@@ -13,7 +13,9 @@ dependencies:
   lvgl/lvgl: "^8"
 
   espressif/esp_lvgl_port:
-    version: "^2"
+    # 钉在 2.7.2 (2026-02 发布): 2.8+ 使用了 esp_lcd 在 IDF v5.5.5 才引入的
+    # on_frame_buf_complete 回调, 与本地 IDF v5.5.3 + SDMMC 补丁不兼容
+    version: "==2.7.2"
     public: true
 
   button:

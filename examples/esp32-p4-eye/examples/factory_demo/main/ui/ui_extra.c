@@ -26,6 +26,8 @@
 #include "app_video_stream.h"
 #include "app_isp.h"
 
+#include "esp_app_desc.h"
+
 /* Constants */
 #define IMG_BASE_ZOOM       60
 #define BTN_ZOOM_FACTOR     2.3
@@ -73,6 +75,7 @@ static uint32_t hue_percent = DEFAULT_HUE_PERCENT;
 
 // UI elements
 static lv_obj_t *scroll_cont = NULL;
+static lv_obj_t *version_page_label = NULL;
 static lv_obj_t *info_label = NULL;
 static lv_obj_t *selected_btn = NULL;
 static lv_coord_t btn_width = 0;
@@ -122,6 +125,7 @@ static const PageMapping page_map[] = {
     {"ALBUM", UI_PAGE_ALBUM},
     {"USB DISK", UI_PAGE_USB_DISK},
     {"SETTINGS", UI_PAGE_SETTINGS},
+    {"VERSION", UI_PAGE_VERSION},
     {NULL, -1}
 };
 
@@ -133,6 +137,7 @@ static void ui_extra_redirect_to_video_mode_page(void);
 static void ui_extra_redirect_to_album_page(void);
 static void ui_extra_redirect_to_usb_disk_page(void);
 static void ui_extra_redirect_to_settings_page(void);
+static void ui_extra_redirect_to_version_page(void);
 static void ui_extra_clear_popup_window(void);
 static void ui_extra_focus_on_picture_delete(void);
 static void ui_extra_update_ai_detect_mode_label(void);
@@ -412,6 +417,45 @@ static lv_obj_t * create_img_button(lv_obj_t *parent, const void *img_src, const
 }
 
 /**
+ * @brief Create a text-only menu button (no icon)
+ * @param parent Parent object
+ * @param btn_text Button text (also used as user data)
+ * @return Created button object
+ */
+static lv_obj_t * create_text_button(lv_obj_t *parent, const char *btn_text) {
+    if (!parent || !btn_text) {
+        ESP_LOGW(TAG, "Invalid parameters for create_text_button");
+        return NULL;
+    }
+
+    lv_obj_t * btn = lv_btn_create(parent);
+
+    lv_obj_set_user_data(btn, (void *)btn_text);
+
+    lv_obj_set_style_bg_opa(btn, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_opa(btn, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(btn, 0, 0);
+    lv_obj_set_style_shadow_width(btn, 0, 0);
+    lv_obj_set_style_shadow_spread(btn, 0, 0);
+    lv_obj_set_style_shadow_opa(btn, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_shadow_ofs_x(btn, 0, 0);
+    lv_obj_set_style_shadow_ofs_y(btn, 0, 0);
+
+    lv_obj_set_width(btn, lv_pct(100));
+    lv_obj_set_height(btn, 30);
+
+    // Create and configure the text label as icon substitute
+    lv_obj_t * label = lv_label_create(btn);
+    lv_label_set_text(label, "V");
+    lv_obj_set_style_text_font(label, &lv_font_montserrat_18, 0);
+    lv_obj_set_style_text_color(label, lv_color_hex(0x000000), 0);
+    lv_obj_align(label, LV_ALIGN_CENTER, 0, 0);
+    lv_obj_add_flag(label, LV_OBJ_FLAG_FLOATING);
+
+    return btn;
+}
+
+/**
  * @brief Update settings focus
  * @param new_item New selected item index
  */
@@ -555,6 +599,8 @@ static void scroll_end_event_cb(lv_event_t * e)
                 } else if(strcmp(btn_text, "USB DISK") == 0) {
                     lv_obj_align(info_label, LV_ALIGN_CENTER, -7, 60);
                 } else if(strcmp(btn_text, "SETTINGS") == 0) {
+                    lv_obj_align(info_label, LV_ALIGN_CENTER, -9, 60);
+                } else if(strcmp(btn_text, "VERSION") == 0) {
                     lv_obj_align(info_label, LV_ALIGN_CENTER, -9, 60);
                 }
             }
@@ -773,11 +819,11 @@ static void lv_scroll_create(void)
     lv_label_set_text(info_label, "");  
 
     const char* btn_texts[] = {
-        "CAMERA", "INTERVAL CAM", "VIDEO MODE", "AI DETECT","ALBUM", 
-        "USB DISK", "SETTINGS"
+        "CAMERA", "INTERVAL CAM", "VIDEO MODE", "AI DETECT","ALBUM",
+        "USB DISK", "SETTINGS", "VERSION"
     };
 
-    // Define the image source for each button
+    // Define the image source for each button (NULL = text-only button)
     const void* img_srcs[] = {
         &ui_img_camera_big_png,
         &ui_img_interval_big_png,
@@ -786,16 +832,24 @@ static void lv_scroll_create(void)
         &ui_img_album_big_png,
         &ui_img_usb_big_png,
         &ui_img_settings_big_png,
+        NULL,
     };
-    
+
     // Use a loop to create all buttons
     lv_obj_t *btn = NULL;
     for (int i = 0; i < sizeof(btn_texts)/sizeof(btn_texts[0]); i++) {
-        btn = create_img_button(
-            scroll_cont,
-            img_srcs[i],
-            btn_texts[i]
-        );
+        if (img_srcs[i] == NULL) {
+            btn = create_text_button(
+                scroll_cont,
+                btn_texts[i]
+            );
+        } else {
+            btn = create_img_button(
+                scroll_cont,
+                img_srcs[i],
+                btn_texts[i]
+            );
+        }
     }
         
     lv_obj_update_layout(btn);
@@ -855,6 +909,11 @@ void ui_extra_clear_page(void)
     // Hide AI mode label if it exists
     if (ai_mode_label != NULL) {
         lv_obj_add_flag(ai_mode_label, LV_OBJ_FLAG_HIDDEN);
+    }
+
+    // Hide version page label if it exists
+    if (version_page_label != NULL) {
+        lv_obj_add_flag(version_page_label, LV_OBJ_FLAG_HIDDEN);
     }
 }
 
@@ -1037,6 +1096,37 @@ static void ui_extra_redirect_to_settings_page(void)
 }
 
 /**
+ * @brief Redirect to version page
+ */
+static void ui_extra_redirect_to_version_page(void)
+{
+    current_page = UI_PAGE_VERSION;
+
+    ui_extra_clear_page();
+
+    const esp_app_desc_t *desc = esp_app_get_description();
+
+    if (version_page_label == NULL) {
+        version_page_label = lv_label_create(ui_ScreenCamera);
+        lv_obj_set_style_text_font(version_page_label, &lv_font_montserrat_16, 0);
+        lv_obj_set_style_text_color(version_page_label, lv_color_hex(0x000000), 0);
+        lv_obj_set_style_bg_color(version_page_label, lv_color_hex(0xFFFFFF), 0);
+        lv_obj_set_style_bg_opa(version_page_label, LV_OPA_80, 0);
+        lv_obj_set_style_pad_all(version_page_label, 15, 0);
+        lv_obj_set_style_radius(version_page_label, 8, 0);
+        lv_obj_align(version_page_label, LV_ALIGN_CENTER, 0, 0);
+    }
+
+    char buf[160];
+    snprintf(buf, sizeof(buf),
+             "VERSION\nFirmware: %s\nIDF: %s\nBuilt: %s %s",
+             desc->version, desc->idf_ver, desc->date, desc->time);
+    lv_label_set_text(version_page_label, buf);
+
+    lv_obj_clear_flag(version_page_label, LV_OBJ_FLAG_HIDDEN);
+}
+
+/**
  * @brief Redirect to AI detect page
  */
 static void ui_extra_redirect_to_ai_detect_page(void)
@@ -1162,6 +1252,9 @@ void ui_extra_goto_page(ui_page_t page)
             break;
         case UI_PAGE_SETTINGS:
             ui_extra_redirect_to_settings_page();
+            break;
+        case UI_PAGE_VERSION:
+            ui_extra_redirect_to_version_page();
             break;
         case UI_PAGE_AI_DETECT:
             ui_extra_redirect_to_ai_detect_page();

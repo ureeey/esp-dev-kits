@@ -28,6 +28,7 @@
 #include "freertos/task.h"
 
 #include "app_console.h"
+#include "app_wifi.h"
 
 static const char *TAG = "app_console";
 
@@ -130,11 +131,10 @@ static int cmd_sd(int argc, char **argv)
     return 0;
 }
 
-/*--------------- command: wifi (placeholder) ---------------*/
+/*--------------- command: wifi ---------------*/
 static int cmd_wifi(int argc, char **argv)
 {
-    printf("wifi: not implemented yet (esp-hosted work in progress)\n");
-    return 0;
+    return app_wifi_scan();
 }
 
 /*--------------- command table ---------------*/

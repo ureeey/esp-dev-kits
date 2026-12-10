@@ -20,6 +20,7 @@
 #include "app_ai_detect.h"
 #include "app_qma6100.h"
 #include "app_console.h"
+#include "app_wifi.h"
 
 static const char *TAG = "main";
 
@@ -82,6 +83,12 @@ void app_main(void)
     // Initialize the serial console
     ESP_LOGI(TAG, "Initialize the serial console");
     ESP_ERROR_CHECK(app_console_init());
+
+    // Initialize WiFi (esp-hosted link to on-board C6, may take several seconds)
+    ESP_LOGI(TAG, "Initialize WiFi");
+    if (app_wifi_init() != ESP_OK) {
+        ESP_LOGW(TAG, "WiFi initialization failed, continuing without WiFi");
+    }
 
     ESP_LOGI(TAG, "Application initialization completed");
 }

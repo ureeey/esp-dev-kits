@@ -20,11 +20,13 @@
 #include "lvgl.h"
 
 #include "ui_extra.h"
+#include "bsp/esp-bsp.h"
 
 #include "app_storage.h"
 #include "app_album.h"
 #include "app_video_stream.h"
 #include "app_isp.h"
+#include "app_wifi.h"
 
 #include "esp_app_desc.h"
 
@@ -76,6 +78,28 @@ static uint32_t hue_percent = DEFAULT_HUE_PERCENT;
 // UI elements
 static lv_obj_t *scroll_cont = NULL;
 static lv_obj_t *version_page_label = NULL;
+static lv_obj_t *main_bg = NULL;   // light-gray backdrop of the main menu
+
+#define WIFI_AP_PER_PAGE   5
+#define WIFI_SSID_MAX      12
+static lv_obj_t *wifi_page_label = NULL;
+static lv_obj_t *wifi_level_label = NULL;   // right-aligned signal strength column
+static char wifi_ap_lines[10][24];
+static int wifi_ap_rssi[10];
+static int wifi_ap_count = 0;
+static int wifi_page_index = 0;
+static TaskHandle_t wifi_scan_task_handle = NULL;
+
+static const char *wifi_level_str(int rssi)
+{
+    if (rssi >= -60) {
+        return "High";
+    }
+    if (rssi >= -75) {
+        return "Mid";
+    }
+    return "Low";
+}
 static lv_obj_t *info_label = NULL;
 static lv_obj_t *selected_btn = NULL;
 static lv_coord_t btn_width = 0;
@@ -126,6 +150,7 @@ static const PageMapping page_map[] = {
     {"USB DISK", UI_PAGE_USB_DISK},
     {"SETTINGS", UI_PAGE_SETTINGS},
     {"VERSION", UI_PAGE_VERSION},
+    {"WIFI", UI_PAGE_WIFI},
     {NULL, -1}
 };
 
@@ -138,6 +163,7 @@ static void ui_extra_redirect_to_album_page(void);
 static void ui_extra_redirect_to_usb_disk_page(void);
 static void ui_extra_redirect_to_settings_page(void);
 static void ui_extra_redirect_to_version_page(void);
+static void ui_extra_redirect_to_wifi_page(void);
 static void ui_extra_clear_popup_window(void);
 static void ui_extra_focus_on_picture_delete(void);
 static void ui_extra_update_ai_detect_mode_label(void);
@@ -417,13 +443,14 @@ static lv_obj_t * create_img_button(lv_obj_t *parent, const void *img_src, const
 }
 
 /**
- * @brief Create a text-only menu button (no icon)
+ * @brief Create a symbol-icon menu button (LVGL built-in symbol font)
  * @param parent Parent object
- * @param btn_text Button text (also used as user data)
+ * @param btn_text Button text (used as user data)
+ * @param symbol LVGL symbol string (e.g. LV_SYMBOL_WIFI)
  * @return Created button object
  */
-static lv_obj_t * create_text_button(lv_obj_t *parent, const char *btn_text) {
-    if (!parent || !btn_text) {
+static lv_obj_t * create_text_button(lv_obj_t *parent, const char *btn_text, const char *symbol) {
+    if (!parent || !btn_text || !symbol) {
         ESP_LOGW(TAG, "Invalid parameters for create_text_button");
         return NULL;
     }
@@ -444,10 +471,10 @@ static lv_obj_t * create_text_button(lv_obj_t *parent, const char *btn_text) {
     lv_obj_set_width(btn, lv_pct(100));
     lv_obj_set_height(btn, 30);
 
-    // Create and configure the text label as icon substitute
+    // Symbol label (built-in icon font, no image asset needed)
     lv_obj_t * label = lv_label_create(btn);
-    lv_label_set_text(label, "V");
-    lv_obj_set_style_text_font(label, &lv_font_montserrat_18, 0);
+    lv_label_set_text(label, symbol);
+    lv_obj_set_style_text_font(label, &lv_font_montserrat_20, 0);
     lv_obj_set_style_text_color(label, lv_color_hex(0x000000), 0);
     lv_obj_align(label, LV_ALIGN_CENTER, 0, 0);
     lv_obj_add_flag(label, LV_OBJ_FLAG_FLOATING);
@@ -602,6 +629,8 @@ static void scroll_end_event_cb(lv_event_t * e)
                     lv_obj_align(info_label, LV_ALIGN_CENTER, -9, 60);
                 } else if(strcmp(btn_text, "VERSION") == 0) {
                     lv_obj_align(info_label, LV_ALIGN_CENTER, -9, 60);
+                } else if(strcmp(btn_text, "WIFI") == 0) {
+                    lv_obj_align(info_label, LV_ALIGN_CENTER, -9, 60);
                 }
             }
         }
@@ -613,7 +642,7 @@ static void scroll_end_event_cb(lv_event_t * e)
 
             // Reset the icon position to the default position
             lv_obj_t * img = lv_obj_get_child(child, 0);
-            if(img) {
+            if(img && lv_obj_check_type(img, &lv_img_class)) {
                 lv_img_set_zoom(img, IMG_BASE_ZOOM);
                 lv_obj_refr_size(img);
                 lv_obj_align(img, LV_ALIGN_CENTER, 0, 0);
@@ -625,7 +654,7 @@ static void scroll_end_event_cb(lv_event_t * e)
 
         // Set the special position for the center button
         lv_obj_t * img = lv_obj_get_child(closest_child, 0);
-        if(img) {
+        if(img && lv_obj_check_type(img, &lv_img_class)) {
             lv_img_set_zoom(img, IMG_BASE_ZOOM * IMG_ZOOM_FACTOR);
             lv_obj_refr_size(img);
             lv_obj_set_pos(img, IMG_ZOOM_OFFSET, 0);
@@ -788,6 +817,14 @@ static void pop_up_additional_photo_callback(lv_timer_t * timer)
  */
 static void lv_scroll_create(void)
 {
+    // Light-gray backdrop behind the main menu (covers the live preview)
+    main_bg = lv_obj_create(ui_PanelCanvas);
+    lv_obj_set_size(main_bg, 240, 240);
+    lv_obj_set_style_bg_color(main_bg, lv_color_hex(0xE0E0E0), 0);
+    lv_obj_set_style_bg_opa(main_bg, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(main_bg, 0, 0);
+    lv_obj_set_style_radius(main_bg, 0, 0);
+
     // Create main container
     scroll_cont = lv_obj_create(ui_PanelCanvas);
     lv_obj_set_size(scroll_cont, 240, 240);
@@ -814,16 +851,16 @@ static void lv_scroll_create(void)
 
     info_label = lv_label_create(ui_PanelCanvas);
     lv_obj_set_style_text_font(info_label, &lv_font_montserrat_16, 0);
-    lv_obj_set_style_text_color(info_label, lv_color_hex(0x000000), 0);
+    lv_obj_set_style_text_color(info_label, lv_color_hex(0x2E8B57), 0);   // eye-friendly green
     lv_obj_align(info_label, LV_ALIGN_CENTER, 3, 50);
     lv_label_set_text(info_label, "");  
 
     const char* btn_texts[] = {
         "CAMERA", "INTERVAL CAM", "VIDEO MODE", "AI DETECT","ALBUM",
-        "USB DISK", "SETTINGS", "VERSION"
+        "USB DISK", "SETTINGS", "VERSION", "WIFI"
     };
 
-    // Define the image source for each button (NULL = text-only button)
+    // Define the image source for each button (NULL = symbol button)
     const void* img_srcs[] = {
         &ui_img_camera_big_png,
         &ui_img_interval_big_png,
@@ -833,6 +870,14 @@ static void lv_scroll_create(void)
         &ui_img_usb_big_png,
         &ui_img_settings_big_png,
         NULL,
+        NULL,
+    };
+
+    // LVGL built-in symbols for symbol buttons (index matches img_srcs)
+    const char* btn_symbols[] = {
+        NULL, NULL, NULL, NULL, NULL, NULL, NULL,
+        LV_SYMBOL_LIST,    // VERSION
+        LV_SYMBOL_WIFI,    // WIFI
     };
 
     // Use a loop to create all buttons
@@ -841,7 +886,8 @@ static void lv_scroll_create(void)
         if (img_srcs[i] == NULL) {
             btn = create_text_button(
                 scroll_cont,
-                btn_texts[i]
+                btn_texts[i],
+                btn_symbols[i]
             );
         } else {
             btn = create_img_button(
@@ -864,6 +910,9 @@ static void lv_scroll_create(void)
     if (initial_text) {
         lv_label_set_text(info_label, initial_text);
     }
+
+    /* Keep the gray backdrop under every overlay (popups, masks, arrows) */
+    lv_obj_move_background(main_bg);
 }
 
 /*-------------------------------------------------*/
@@ -905,6 +954,11 @@ void ui_extra_clear_page(void)
     lv_obj_add_flag(ui_PanelCanvasPopupAICamera, LV_OBJ_FLAG_HIDDEN);
     lv_obj_add_flag(scroll_cont, LV_OBJ_FLAG_HIDDEN);
     lv_obj_add_flag(info_label, LV_OBJ_FLAG_HIDDEN);
+
+    // Hide the main menu backdrop (shown again by redirect_to_main_page)
+    if (main_bg != NULL) {
+        lv_obj_add_flag(main_bg, LV_OBJ_FLAG_HIDDEN);
+    }
     
     // Hide AI mode label if it exists
     if (ai_mode_label != NULL) {
@@ -914,6 +968,14 @@ void ui_extra_clear_page(void)
     // Hide version page label if it exists
     if (version_page_label != NULL) {
         lv_obj_add_flag(version_page_label, LV_OBJ_FLAG_HIDDEN);
+    }
+
+    // Hide WiFi page labels if they exist
+    if (wifi_page_label != NULL) {
+        lv_obj_add_flag(wifi_page_label, LV_OBJ_FLAG_HIDDEN);
+    }
+    if (wifi_level_label != NULL) {
+        lv_obj_add_flag(wifi_level_label, LV_OBJ_FLAG_HIDDEN);
     }
 }
 
@@ -968,6 +1030,9 @@ static void ui_extra_redirect_to_main_page(void)
     lv_obj_clear_flag(ui_ImageCanvasUp, LV_OBJ_FLAG_HIDDEN);
     lv_obj_clear_flag(ui_ImageCanvasDown, LV_OBJ_FLAG_HIDDEN);
     lv_obj_clear_flag(ui_PanelCanvasMaskLarge, LV_OBJ_FLAG_HIDDEN);
+    if (main_bg != NULL) {
+        lv_obj_clear_flag(main_bg, LV_OBJ_FLAG_HIDDEN);
+    }
 
     _ui_screen_change(&ui_ScreenCamera, LV_SCR_LOAD_ANIM_NONE, 0, 0, ui_ScreenCamera_screen_init);
 }
@@ -1071,12 +1136,15 @@ static void ui_extra_redirect_to_settings_page(void)
     current_page = UI_PAGE_SETTINGS;
 
     ui_extra_clear_page();
-    
+
     lv_obj_clear_flag(ui_PanelSettings, LV_OBJ_FLAG_HIDDEN);
     lv_obj_clear_flag(ui_PanelSettingsMenu, LV_OBJ_FLAG_HIDDEN);
     lv_obj_clear_flag(ui_ImageCanvasSelect, LV_OBJ_FLAG_HIDDEN);
     lv_obj_clear_flag(ui_ImageCanvasUp, LV_OBJ_FLAG_HIDDEN);
     lv_obj_clear_flag(ui_ImageCanvasDown, LV_OBJ_FLAG_HIDDEN);
+    if (main_bg != NULL) {
+        lv_obj_clear_flag(main_bg, LV_OBJ_FLAG_HIDDEN);   // menu page: gray backdrop
+    }
 
     // Initialize settings items
     settings_items[0] = ui_PanelPanelSettingsGyroscope;
@@ -1124,6 +1192,140 @@ static void ui_extra_redirect_to_version_page(void)
     lv_label_set_text(version_page_label, buf);
 
     lv_obj_clear_flag(version_page_label, LV_OBJ_FLAG_HIDDEN);
+    if (main_bg != NULL) {
+        lv_obj_clear_flag(main_bg, LV_OBJ_FLAG_HIDDEN);   // info page: gray backdrop
+    }
+}
+
+/**
+ * @brief Render the WiFi scan page content (current page slice)
+ */
+static void ui_extra_render_wifi_page(void)
+{
+    int pages = (wifi_ap_count + WIFI_AP_PER_PAGE - 1) / WIFI_AP_PER_PAGE;
+    if (pages == 0) {
+        pages = 1;
+    }
+    if (wifi_page_index >= pages) {
+        wifi_page_index = pages - 1;
+    }
+    int start = wifi_page_index * WIFI_AP_PER_PAGE;
+    int end = start + WIFI_AP_PER_PAGE;
+    if (end > wifi_ap_count) {
+        end = wifi_ap_count;
+    }
+
+    char buf[256];
+    int off = 0;
+    off += snprintf(buf + off, sizeof(buf) - off, "WiFi Scan (%d APs)\n", wifi_ap_count);
+    for (int i = start; i < end; i++) {
+        off += snprintf(buf + off, sizeof(buf) - off, "%s\n", wifi_ap_lines[i]);
+    }
+    if (wifi_ap_count == 0) {
+        off += snprintf(buf + off, sizeof(buf) - off, "No APs found\n");
+    }
+    off += snprintf(buf + off, sizeof(buf) - off, "\nPage %d/%d", wifi_page_index + 1, pages);
+    lv_label_set_text(wifi_page_label, buf);
+
+    /* Right column: signal levels. Line count must match the page label
+     * exactly (same font -> same line height -> rows stay aligned). */
+    char lvl[64];
+    off = 0;
+    off += snprintf(lvl + off, sizeof(lvl) - off, "\n");               // header line
+    for (int i = start; i < end; i++) {
+        off += snprintf(lvl + off, sizeof(lvl) - off, "%s\n",
+                        wifi_level_str(wifi_ap_rssi[i]));
+    }
+    if (wifi_ap_count == 0) {
+        off += snprintf(lvl + off, sizeof(lvl) - off, "\n");           // "No APs found" line
+    }
+    off += snprintf(lvl + off, sizeof(lvl) - off, "\n");               // blank line
+    off += snprintf(lvl + off, sizeof(lvl) - off, "\n");               // "Page x/y" line
+    lv_label_set_text(wifi_level_label, lvl);
+
+    /* The page label's height changes with the text (scan states), so
+     * re-anchor the level column to its text area's top-right corner
+     * after every render. */
+    lv_obj_update_layout(wifi_page_label);
+    lv_obj_align_to(wifi_level_label, wifi_page_label, LV_ALIGN_TOP_RIGHT, 0, 0);
+}
+
+/**
+ * @brief Background WiFi scan task (keeps the UI task unblocked)
+ */
+static void wifi_scan_task(void *arg)
+{
+    wifi_ap_record_t *recs = NULL;
+    uint16_t num = 0;
+    int ret = app_wifi_scan_sorted(&recs, &num);
+
+    bsp_display_lock(0);
+    wifi_ap_count = 0;
+    wifi_page_index = 0;
+    if (ret == 0 && num > 0) {
+        for (int i = 0; i < num; i++) {
+            snprintf(wifi_ap_lines[i], sizeof(wifi_ap_lines[0]),
+                     "%2d.%.*s", i + 1, WIFI_SSID_MAX, (char *)recs[i].ssid);
+            wifi_ap_rssi[i] = recs[i].rssi;
+        }
+        wifi_ap_count = num;
+        free(recs);
+    }
+    ui_extra_render_wifi_page();
+    bsp_display_unlock();
+
+    wifi_scan_task_handle = NULL;
+    vTaskDelete(NULL);
+}
+
+/**
+ * @brief Redirect to WiFi scan page
+ */
+static void ui_extra_redirect_to_wifi_page(void)
+{
+    current_page = UI_PAGE_WIFI;
+
+    ui_extra_clear_page();
+
+    if (wifi_page_label == NULL) {
+        wifi_page_label = lv_label_create(ui_ScreenCamera);
+        lv_obj_set_style_text_font(wifi_page_label, &lv_font_montserrat_16, 0);
+        lv_obj_set_style_text_color(wifi_page_label, lv_color_hex(0x000000), 0);
+        lv_obj_set_style_bg_color(wifi_page_label, lv_color_hex(0xFFFFFF), 0);
+        lv_obj_set_style_bg_opa(wifi_page_label, LV_OPA_80, 0);
+        lv_obj_set_style_pad_all(wifi_page_label, 10, 0);
+        lv_obj_set_style_radius(wifi_page_label, 8, 0);
+        lv_obj_set_width(wifi_page_label, 230);
+        lv_label_set_long_mode(wifi_page_label, LV_LABEL_LONG_CLIP);
+        lv_obj_align(wifi_page_label, LV_ALIGN_CENTER, 0, 0);
+
+        /* Right-aligned signal strength column, overlaid on the page label */
+        wifi_level_label = lv_label_create(ui_ScreenCamera);
+        lv_obj_set_style_text_font(wifi_level_label, &lv_font_montserrat_16, 0);
+        lv_obj_set_style_text_color(wifi_level_label, lv_color_hex(0x000000), 0);
+        lv_obj_set_style_text_align(wifi_level_label, LV_TEXT_ALIGN_RIGHT, 0);
+        lv_obj_set_style_bg_opa(wifi_level_label, LV_OPA_TRANSP, 0);
+        lv_obj_set_width(wifi_level_label, 45);
+        lv_label_set_long_mode(wifi_level_label, LV_LABEL_LONG_CLIP);
+        /* align_to offsets are relative to the base's CONTENT area
+         * (pad already included) -> (0,0) = text area's top-right corner */
+        lv_obj_align_to(wifi_level_label, wifi_page_label, LV_ALIGN_TOP_RIGHT, 0, 0);
+    }
+
+    wifi_ap_count = 0;
+    wifi_page_index = 0;
+    lv_label_set_text(wifi_page_label, "WiFi Scan\nScanning...");
+    lv_label_set_text(wifi_level_label, "");
+    lv_obj_clear_flag(wifi_page_label, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_clear_flag(wifi_level_label, LV_OBJ_FLAG_HIDDEN);
+    if (main_bg != NULL) {
+        lv_obj_clear_flag(main_bg, LV_OBJ_FLAG_HIDDEN);   // info page: gray backdrop
+    }
+
+    /* Run the scan in a background task so the UI task never blocks */
+    if (wifi_scan_task_handle == NULL) {
+        xTaskCreate(wifi_scan_task, "wifi_scan", 4096, NULL, 5, &wifi_scan_task_handle);
+    }
 }
 
 /**
@@ -1255,6 +1457,9 @@ void ui_extra_goto_page(ui_page_t page)
             break;
         case UI_PAGE_VERSION:
             ui_extra_redirect_to_version_page();
+            break;
+        case UI_PAGE_WIFI:
+            ui_extra_redirect_to_wifi_page();
             break;
         case UI_PAGE_AI_DETECT:
             ui_extra_redirect_to_ai_detect_page();
@@ -1600,6 +1805,13 @@ void ui_extra_btn_up(void)
             lv_obj_add_flag(info_label, LV_OBJ_FLAG_HIDDEN);
             break;
             
+        case UI_PAGE_WIFI:
+            if (wifi_page_index > 0) {
+                wifi_page_index--;
+                ui_extra_render_wifi_page();
+            }
+            break;
+
         case UI_PAGE_SETTINGS:
             if (is_camera_settings_panel_active) {
                 // camera settings panel is active
@@ -1683,6 +1895,13 @@ void ui_extra_btn_down(void)
             lv_obj_add_flag(info_label, LV_OBJ_FLAG_HIDDEN);
             break;
             
+        case UI_PAGE_WIFI:
+            if ((wifi_page_index + 1) * WIFI_AP_PER_PAGE < wifi_ap_count) {
+                wifi_page_index++;
+                ui_extra_render_wifi_page();
+            }
+            break;
+
         case UI_PAGE_SETTINGS:
             if (is_camera_settings_panel_active) {
                 // camera settings panel is active
@@ -2012,6 +2231,11 @@ void ui_extra_btn_encoder(void)
     }
 
     if(!is_sd_card_mounted) {
+        /* WiFi page must stay usable without an SD card (re-scan) */
+        if (current_page == UI_PAGE_WIFI) {
+            ui_extra_redirect_to_wifi_page();
+            return;
+        }
         switch(current_page) {
             case UI_PAGE_CAMERA:
             case UI_PAGE_INTERVAL_CAM:
@@ -2037,6 +2261,9 @@ void ui_extra_btn_encoder(void)
     switch(current_page) {
         case UI_PAGE_MAIN:
             ui_extra_btn_menu();
+            break;
+        case UI_PAGE_WIFI:
+            ui_extra_redirect_to_wifi_page();   // encoder press = re-scan
             break;
         case UI_PAGE_INTERVAL_CAM:
             if(lv_interval_timer) {

@@ -1,7 +1,7 @@
 /*
  * app_wifi.c - WiFi over esp-hosted (on-board ESP32-C6 co-processor)
  *
- * Transport: UART (P4 UART1: TX GPIO31 / RX GPIO32, 2-wire),
+ * Transport: SDIO 4-bit (CMD=27 CLK=28 D0=29 D1=30 D2=31 D3=32, RST=9),
  * configured via the official ESP32-P4-EYE board profile in esp_hosted Kconfig.
  */
 
@@ -60,28 +60,92 @@ esp_err_t app_wifi_init(void)
     return ESP_OK;
 }
 
-int app_wifi_scan(void)
+#define APP_WIFI_MAX_AP  10
+
+static int s_rssi_cmp(const void *a, const void *b)
 {
-    esp_err_t ret = esp_wifi_scan_start(NULL, true);
-    if (ret != ESP_OK) {
-        printf("Scan start failed: %s\n", esp_err_to_name(ret));
-        return 1;
+    const wifi_ap_record_t *ra = a;
+    const wifi_ap_record_t *rb = b;
+    return rb->rssi - ra->rssi;   // strongest first
+}
+
+int app_wifi_scan_sorted(wifi_ap_record_t **records, uint16_t *num)
+{
+    *records = NULL;
+    *num = 0;
+
+    /* Scan twice and merge by BSSID: a single scan often misses APs */
+    wifi_ap_record_t all[APP_WIFI_MAX_AP * 2];
+    int total = 0;
+
+    for (int pass = 0; pass < 2; pass++) {
+        esp_err_t ret = esp_wifi_scan_start(NULL, true);
+        if (ret != ESP_OK) {
+            printf("Scan start failed: %s\n", esp_err_to_name(ret));
+            break;
+        }
+
+        uint16_t n = 0;
+        esp_wifi_scan_get_ap_num(&n);
+        if (n > APP_WIFI_MAX_AP) {
+            n = APP_WIFI_MAX_AP;
+        }
+        if (n == 0) {
+            continue;
+        }
+
+        wifi_ap_record_t *recs = calloc(n, sizeof(wifi_ap_record_t));
+        if (recs == NULL) {
+            printf("No memory for scan results\n");
+            break;
+        }
+        esp_wifi_scan_get_ap_records(&n, recs);
+
+        for (int i = 0; i < n && total < (int)(sizeof(all) / sizeof(all[0])); i++) {
+            bool dup = false;
+            for (int j = 0; j < total; j++) {
+                if (memcmp(all[j].bssid, recs[i].bssid, 6) == 0) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (!dup) {
+                all[total++] = recs[i];
+            }
+        }
+        free(recs);
     }
 
-    uint16_t num = 0;
-    esp_wifi_scan_get_ap_num(&num);
-    printf("Found %d APs\n", num);
-    if (num == 0) {
+    if (total == 0) {
         return 0;
     }
 
-    wifi_ap_record_t *recs = calloc(num, sizeof(wifi_ap_record_t));
-    if (recs == NULL) {
+    qsort(all, total, sizeof(wifi_ap_record_t), s_rssi_cmp);
+    if (total > APP_WIFI_MAX_AP) {
+        total = APP_WIFI_MAX_AP;
+    }
+
+    wifi_ap_record_t *out = calloc(total, sizeof(wifi_ap_record_t));
+    if (out == NULL) {
         printf("No memory for scan results\n");
         return 1;
     }
+    memcpy(out, all, total * sizeof(wifi_ap_record_t));
 
-    esp_wifi_scan_get_ap_records(&num, recs);
+    *records = out;
+    *num = total;
+    return 0;
+}
+
+int app_wifi_scan(void)
+{
+    wifi_ap_record_t *recs = NULL;
+    uint16_t num = 0;
+    if (app_wifi_scan_sorted(&recs, &num) != 0) {
+        return 1;
+    }
+
+    printf("Found %d APs\n", num);
     for (int i = 0; i < num; i++) {
         printf("%2d. %-32s RSSI:%4d CH:%2d %s\n",
                i + 1,

@@ -117,7 +117,8 @@ static void handle_knob_rotation(int direction, void (*action_camera)(void), voi
             ui_extra_get_current_page() == UI_PAGE_VIDEO_MODE ||
             ui_extra_get_current_page() == UI_PAGE_AI_DETECT) {
             action_camera();
-        } else if (ui_extra_get_current_page() == UI_PAGE_MAIN) {
+        } else if (ui_extra_get_current_page() == UI_PAGE_MAIN ||
+                   ui_extra_get_current_page() == UI_PAGE_WIFI) {
             action_main();
         } else if (ui_extra_get_current_page() == UI_PAGE_SETTINGS) {
             action_settings();

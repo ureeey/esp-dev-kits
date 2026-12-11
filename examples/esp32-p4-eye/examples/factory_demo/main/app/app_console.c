@@ -134,6 +134,11 @@ static int cmd_sd(int argc, char **argv)
 /*--------------- command: wifi ---------------*/
 static int cmd_wifi(int argc, char **argv)
 {
+    /* Lazy WiFi: bring up the SDIO link on first use (not at boot) */
+    if (app_wifi_init() != ESP_OK) {
+        printf("WiFi bring-up failed\n");
+        return 1;
+    }
     return app_wifi_scan();
 }
 

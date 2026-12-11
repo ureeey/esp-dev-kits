@@ -46,6 +46,10 @@ CONFIG_ESP_CONSOLE_SECONDARY_NONE=y
 # esp-hosted over SDIO to on-board ESP32-C6 (official ESP32-P4-EYE board profile)
 CONFIG_ESP_HOSTED_CP_TARGET_ESP32C6=y
 CONFIG_ESP32P4_EYE_C6_BOARD=y
+# Lazy WiFi: the SDIO link is brought up by app_wifi_init() on first use
+# (WiFi page entry / 'wifi' console command), NOT at boot — keeps SDIO off
+# the shared SDMMC controller during boot-time SD card enumeration.
+CONFIG_ESP_HOSTED_AUTO_CALL_INIT_BEFORE_APP_MAIN=n
 CONFIG_ESP_HOSTED_HOST_TRANSPORT_BUS_SDIO=y
 CONFIG_ESP_HOSTED_HOST_SDIO_PIN_CMD=27
 CONFIG_ESP_HOSTED_HOST_SDIO_PIN_CLK=28
@@ -54,7 +58,6 @@ CONFIG_ESP_HOSTED_HOST_SDIO_PIN_D1=30
 CONFIG_ESP_HOSTED_HOST_SDIO_PIN_D2=31
 CONFIG_ESP_HOSTED_HOST_SDIO_PIN_D3=32
 CONFIG_ESP_HOSTED_HOST_SDIO_BUS_WIDTH_4=y
-CONFIG_ESP_HOSTED_HOST_SDIO_CLK_KHZ=20000
 CONFIG_ESP_WIFI_REMOTE_LIBRARY_HOSTED=y
 
 # esp_hosted host features (per official wifi/scan example)

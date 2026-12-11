@@ -1255,6 +1255,17 @@ static void ui_extra_render_wifi_page(void)
  */
 static void wifi_scan_task(void *arg)
 {
+    /* First entry to this page brings up the esp-hosted SDIO link
+     * (lazy WiFi: not started at boot). Takes a few seconds. */
+    if (app_wifi_init() != ESP_OK) {
+        bsp_display_lock(0);
+        lv_label_set_text(wifi_page_label, "WiFi Scan\nWiFi start failed");
+        bsp_display_unlock();
+        wifi_scan_task_handle = NULL;
+        vTaskDelete(NULL);
+        return;
+    }
+
     wifi_ap_record_t *recs = NULL;
     uint16_t num = 0;
     int ret = app_wifi_scan_sorted(&recs, &num);

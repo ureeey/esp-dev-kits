@@ -84,11 +84,10 @@ void app_main(void)
     ESP_LOGI(TAG, "Initialize the serial console");
     ESP_ERROR_CHECK(app_console_init());
 
-    // Initialize WiFi (esp-hosted link to on-board C6, may take several seconds)
-    ESP_LOGI(TAG, "Initialize WiFi");
-    if (app_wifi_init() != ESP_OK) {
-        ESP_LOGW(TAG, "WiFi initialization failed, continuing without WiFi");
-    }
+    // WiFi is NOT started at boot: the esp-hosted SDIO link to the C6 is
+    // brought up lazily on the first entry to the WiFi page (or the first
+    // 'wifi' console command) — see app_wifi_init(). This keeps SDIO off
+    // the shared SDMMC controller during boot-time SD card enumeration.
 
     ESP_LOGI(TAG, "Application initialization completed");
 }

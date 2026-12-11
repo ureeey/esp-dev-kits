@@ -483,6 +483,7 @@ esp_err_t bsp_display_new(const bsp_display_config_t *config, esp_lcd_panel_hand
         .lcd_param_bits = LCD_PARAM_BITS,
         .spi_mode = 3,
         .trans_queue_depth = 2,
+        .flags.psram_dma_direct = true,   // LVGL framebuffer lives in PSRAM: DMA directly, no internal bounce buffer
     };
     if (io_config.pclk_hz != 20 * 1000 * 1000) {
         ESP_LOGW(TAG, "If the pixel clock is not set to 20 MHz, you need to temporarily apply the patch 0001-fix-spi-default-clock-source.patch. For details on how to apply the patch, please refer to the README.");

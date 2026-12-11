@@ -35,6 +35,7 @@ typedef enum {
     UI_PAGE_SETTINGS,       // Settings page
     UI_PAGE_VERSION,        // Version info page
     UI_PAGE_WIFI,           // WiFi scan page
+    UI_PAGE_BLE,            // BLE central page (scales)
     UI_PAGE_AI_DETECT,      // AI detect page
     UI_PAGE_MAX             // Page count
 } ui_page_t;

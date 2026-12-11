@@ -19,6 +19,10 @@
 #include "esp_log.h"
 #include "lvgl.h"
 
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "esp_heap_caps.h"
+
 #include "ui_extra.h"
 #include "bsp/esp-bsp.h"
 
@@ -27,6 +31,7 @@
 #include "app_video_stream.h"
 #include "app_isp.h"
 #include "app_wifi.h"
+#include "app_ble.h"
 
 #include "esp_app_desc.h"
 
@@ -89,6 +94,18 @@ static int wifi_ap_rssi[10];
 static int wifi_ap_count = 0;
 static int wifi_page_index = 0;
 static TaskHandle_t wifi_scan_task_handle = NULL;
+static StackType_t *wifi_scan_stack = NULL;   // PSRAM, allocated once
+static StaticTask_t wifi_scan_tcb;
+
+#define BLE_DEV_PER_PAGE   5
+#define BLE_NAME_MAX       14
+static lv_obj_t *ble_page_label = NULL;
+static char ble_dev_lines[APP_BLE_MAX_DEVICES][32];
+static int ble_dev_count = 0;
+static int ble_sel_index = 0;
+static TaskHandle_t ble_scan_task_handle = NULL;
+static StackType_t *ble_scan_stack = NULL;    // PSRAM, allocated once
+static StaticTask_t ble_scan_tcb;
 
 static const char *wifi_level_str(int rssi)
 {
@@ -151,6 +168,7 @@ static const PageMapping page_map[] = {
     {"SETTINGS", UI_PAGE_SETTINGS},
     {"VERSION", UI_PAGE_VERSION},
     {"WIFI", UI_PAGE_WIFI},
+    {"BLE", UI_PAGE_BLE},
     {NULL, -1}
 };
 
@@ -164,6 +182,7 @@ static void ui_extra_redirect_to_usb_disk_page(void);
 static void ui_extra_redirect_to_settings_page(void);
 static void ui_extra_redirect_to_version_page(void);
 static void ui_extra_redirect_to_wifi_page(void);
+static void ui_extra_redirect_to_ble_page(void);
 static void ui_extra_clear_popup_window(void);
 static void ui_extra_focus_on_picture_delete(void);
 static void ui_extra_update_ai_detect_mode_label(void);
@@ -631,6 +650,8 @@ static void scroll_end_event_cb(lv_event_t * e)
                     lv_obj_align(info_label, LV_ALIGN_CENTER, -9, 60);
                 } else if(strcmp(btn_text, "WIFI") == 0) {
                     lv_obj_align(info_label, LV_ALIGN_CENTER, -9, 60);
+                } else if(strcmp(btn_text, "BLE") == 0) {
+                    lv_obj_align(info_label, LV_ALIGN_CENTER, -9, 60);
                 }
             }
         }
@@ -857,7 +878,7 @@ static void lv_scroll_create(void)
 
     const char* btn_texts[] = {
         "CAMERA", "INTERVAL CAM", "VIDEO MODE", "AI DETECT","ALBUM",
-        "USB DISK", "SETTINGS", "VERSION", "WIFI"
+        "USB DISK", "SETTINGS", "VERSION", "WIFI", "BLE"
     };
 
     // Define the image source for each button (NULL = symbol button)
@@ -871,13 +892,15 @@ static void lv_scroll_create(void)
         &ui_img_settings_big_png,
         NULL,
         NULL,
+        NULL,
     };
 
     // LVGL built-in symbols for symbol buttons (index matches img_srcs)
     const char* btn_symbols[] = {
         NULL, NULL, NULL, NULL, NULL, NULL, NULL,
-        LV_SYMBOL_LIST,    // VERSION
-        LV_SYMBOL_WIFI,    // WIFI
+        LV_SYMBOL_LIST,       // VERSION
+        LV_SYMBOL_WIFI,       // WIFI
+        LV_SYMBOL_BLUETOOTH,  // BLE
     };
 
     // Use a loop to create all buttons
@@ -976,6 +999,11 @@ void ui_extra_clear_page(void)
     }
     if (wifi_level_label != NULL) {
         lv_obj_add_flag(wifi_level_label, LV_OBJ_FLAG_HIDDEN);
+    }
+
+    // Hide BLE page label if it exists
+    if (ble_page_label != NULL) {
+        lv_obj_add_flag(ble_page_label, LV_OBJ_FLAG_HIDDEN);
     }
 }
 
@@ -1251,42 +1279,77 @@ static void ui_extra_render_wifi_page(void)
 }
 
 /**
- * @brief Background WiFi scan task (keeps the UI task unblocked)
+ * @brief Create a persistent worker task with a PSRAM stack
+ *
+ * v5.5 allocates task stacks from internal RAM only, and after BLE bring-up
+ * the largest free internal block can drop below 4KB - plain xTaskCreate
+ * then fails silently and the page stays stuck on "Scanning...". The stack
+ * lives in PSRAM instead (allocated once, kept forever); the task itself is
+ * a worker loop triggered per page entry via task notification, so it is
+ * created exactly once and never deleted (static TCB reuse hazard).
+ *
+ * @return task handle, or NULL on failure
+ */
+static TaskHandle_t ui_extra_create_psram_task(TaskFunction_t fn,
+                                               const char *name,
+                                               StackType_t **stack,
+                                               StaticTask_t *tcb,
+                                               UBaseType_t prio,
+                                               uint32_t stack_bytes)
+{
+    if (*stack == NULL) {
+        *stack = heap_caps_malloc(stack_bytes,
+                                  MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (*stack == NULL) {
+            ESP_LOGE(TAG, "%s: no PSRAM for task stack", name);
+            return NULL;
+        }
+    }
+    TaskHandle_t handle = xTaskCreateStatic(fn, name,
+                                            stack_bytes / sizeof(StackType_t),
+                                            NULL, prio, *stack, tcb);
+    if (handle == NULL) {
+        ESP_LOGE(TAG, "%s: task create failed", name);
+    }
+    return handle;
+}
+
+/**
+ * @brief Background WiFi scan worker (PSRAM stack, notification-triggered)
  */
 static void wifi_scan_task(void *arg)
 {
-    /* First entry to this page brings up the esp-hosted SDIO link
-     * (lazy WiFi: not started at boot). Takes a few seconds. */
-    if (app_wifi_init() != ESP_OK) {
-        bsp_display_lock(0);
-        lv_label_set_text(wifi_page_label, "WiFi Scan\nWiFi start failed");
-        bsp_display_unlock();
-        wifi_scan_task_handle = NULL;
-        vTaskDelete(NULL);
-        return;
-    }
+    for (;;) {
+        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
 
-    wifi_ap_record_t *recs = NULL;
-    uint16_t num = 0;
-    int ret = app_wifi_scan_sorted(&recs, &num);
-
-    bsp_display_lock(0);
-    wifi_ap_count = 0;
-    wifi_page_index = 0;
-    if (ret == 0 && num > 0) {
-        for (int i = 0; i < num; i++) {
-            snprintf(wifi_ap_lines[i], sizeof(wifi_ap_lines[0]),
-                     "%2d.%.*s", i + 1, WIFI_SSID_MAX, (char *)recs[i].ssid);
-            wifi_ap_rssi[i] = recs[i].rssi;
+        /* First entry to this page brings up the esp-hosted SDIO link
+         * (lazy WiFi: not started at boot). Takes a few seconds. */
+        if (app_wifi_init() != ESP_OK) {
+            bsp_display_lock(0);
+            lv_label_set_text(wifi_page_label, "WiFi Scan\nWiFi start failed");
+            bsp_display_unlock();
+            continue;
         }
-        wifi_ap_count = num;
-        free(recs);
-    }
-    ui_extra_render_wifi_page();
-    bsp_display_unlock();
 
-    wifi_scan_task_handle = NULL;
-    vTaskDelete(NULL);
+        wifi_ap_record_t *recs = NULL;
+        uint16_t num = 0;
+        int ret = app_wifi_scan_sorted(&recs, &num);
+
+        bsp_display_lock(0);
+        wifi_ap_count = 0;
+        wifi_page_index = 0;
+        if (ret == 0 && num > 0) {
+            for (int i = 0; i < num; i++) {
+                snprintf(wifi_ap_lines[i], sizeof(wifi_ap_lines[0]),
+                         "%2d.%.*s", i + 1, WIFI_SSID_MAX, (char *)recs[i].ssid);
+                wifi_ap_rssi[i] = recs[i].rssi;
+            }
+            wifi_ap_count = num;
+            free(recs);
+        }
+        ui_extra_render_wifi_page();
+        bsp_display_unlock();
+    }
 }
 
 /**
@@ -1335,7 +1398,136 @@ static void ui_extra_redirect_to_wifi_page(void)
 
     /* Run the scan in a background task so the UI task never blocks */
     if (wifi_scan_task_handle == NULL) {
-        xTaskCreate(wifi_scan_task, "wifi_scan", 4096, NULL, 5, &wifi_scan_task_handle);
+        wifi_scan_task_handle = ui_extra_create_psram_task(
+            wifi_scan_task, "wifi_scan", &wifi_scan_stack, &wifi_scan_tcb,
+            5, 4096);
+    }
+    if (wifi_scan_task_handle != NULL) {
+        xTaskNotifyGive(wifi_scan_task_handle);
+    } else {
+        bsp_display_lock(0);
+        lv_label_set_text(wifi_page_label, "WiFi Scan\nNo memory for task");
+        bsp_display_unlock();
+    }
+}
+
+/**
+ * @brief Render the BLE scan page content (current selection page)
+ */
+static void ui_extra_render_ble_page(void)
+{
+    int pages = (ble_dev_count + BLE_DEV_PER_PAGE - 1) / BLE_DEV_PER_PAGE;
+    if (pages == 0) {
+        pages = 1;
+    }
+    int page = ble_sel_index / BLE_DEV_PER_PAGE;
+    if (page >= pages) {
+        page = pages - 1;
+        ble_sel_index = page * BLE_DEV_PER_PAGE;
+    }
+    int start = page * BLE_DEV_PER_PAGE;
+    int end = start + BLE_DEV_PER_PAGE;
+    if (end > ble_dev_count) {
+        end = ble_dev_count;
+    }
+
+    char buf[512];
+    int off = 0;
+    off += snprintf(buf + off, sizeof(buf) - off, "BLE Scales (%d)\n", ble_dev_count);
+    for (int i = start; i < end; i++) {
+        off += snprintf(buf + off, sizeof(buf) - off, "%c%s\n",
+                        (i == ble_sel_index) ? '>' : ' ', ble_dev_lines[i]);
+    }
+    if (ble_dev_count == 0) {
+        off += snprintf(buf + off, sizeof(buf) - off, "No devices\n");
+    }
+
+    char status[64];
+    app_ble_status_str(status, sizeof(status));
+    off += snprintf(buf + off, sizeof(buf) - off, "\n%s\nPage %d/%d",
+                    status, page + 1, pages);
+    lv_label_set_text(ble_page_label, buf);
+}
+
+/**
+ * @brief Background BLE scan worker (PSRAM stack, notification-triggered)
+ */
+static void ble_scan_task(void *arg)
+{
+    for (;;) {
+        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+
+        /* First entry to this page brings up the SDIO link + NimBLE stack
+         * (lazy BLE: not started at boot). Takes a few seconds. */
+        int n = app_ble_scan(5000);
+        if (n < 0) {
+            bsp_display_lock(0);
+            lv_label_set_text(ble_page_label, "BLE Scales\nBLE start failed");
+            bsp_display_unlock();
+            continue;
+        }
+
+        bsp_display_lock(0);
+        ble_dev_count = 0;
+        ble_sel_index = 0;
+        for (int i = 0; i < n && i < APP_BLE_MAX_DEVICES; i++) {
+            char name[32];
+            uint8_t addr[6];
+            int8_t rssi = 0;
+            if (app_ble_get_dev(i, name, sizeof(name), addr, &rssi)) {
+                snprintf(ble_dev_lines[i], sizeof(ble_dev_lines[0]),
+                         "%2d.%-*.*s %4d", i + 1, BLE_NAME_MAX, BLE_NAME_MAX,
+                         name, rssi);
+            }
+        }
+        ble_dev_count = (n > APP_BLE_MAX_DEVICES) ? APP_BLE_MAX_DEVICES : n;
+        ui_extra_render_ble_page();
+        bsp_display_unlock();
+    }
+}
+
+/**
+ * @brief Redirect to BLE scan page
+ */
+static void ui_extra_redirect_to_ble_page(void)
+{
+    current_page = UI_PAGE_BLE;
+
+    ui_extra_clear_page();
+
+    if (ble_page_label == NULL) {
+        ble_page_label = lv_label_create(ui_ScreenCamera);
+        lv_obj_set_style_text_font(ble_page_label, &lv_font_montserrat_16, 0);
+        lv_obj_set_style_text_color(ble_page_label, lv_color_hex(0x000000), 0);
+        lv_obj_set_style_bg_color(ble_page_label, lv_color_hex(0xFFFFFF), 0);
+        lv_obj_set_style_bg_opa(ble_page_label, LV_OPA_80, 0);
+        lv_obj_set_style_pad_all(ble_page_label, 10, 0);
+        lv_obj_set_style_radius(ble_page_label, 8, 0);
+        lv_obj_set_width(ble_page_label, 230);
+        lv_label_set_long_mode(ble_page_label, LV_LABEL_LONG_CLIP);
+        lv_obj_align(ble_page_label, LV_ALIGN_CENTER, 0, 0);
+    }
+
+    ble_dev_count = 0;
+    ble_sel_index = 0;
+    lv_label_set_text(ble_page_label, "BLE Scales\nScanning...");
+    lv_obj_clear_flag(ble_page_label, LV_OBJ_FLAG_HIDDEN);
+    if (main_bg != NULL) {
+        lv_obj_clear_flag(main_bg, LV_OBJ_FLAG_HIDDEN);   // info page: gray backdrop
+    }
+
+    /* Run the scan in a background task so the UI task never blocks */
+    if (ble_scan_task_handle == NULL) {
+        ble_scan_task_handle = ui_extra_create_psram_task(
+            ble_scan_task, "ble_scan", &ble_scan_stack, &ble_scan_tcb,
+            5, 4096);
+    }
+    if (ble_scan_task_handle != NULL) {
+        xTaskNotifyGive(ble_scan_task_handle);
+    } else {
+        bsp_display_lock(0);
+        lv_label_set_text(ble_page_label, "BLE Scales\nNo memory for task");
+        bsp_display_unlock();
     }
 }
 
@@ -1472,13 +1664,16 @@ void ui_extra_goto_page(ui_page_t page)
         case UI_PAGE_WIFI:
             ui_extra_redirect_to_wifi_page();
             break;
+        case UI_PAGE_BLE:
+            ui_extra_redirect_to_ble_page();
+            break;
         case UI_PAGE_AI_DETECT:
             ui_extra_redirect_to_ai_detect_page();
             break;
         default:
             ui_extra_redirect_to_main_page();
             break;
-    }   
+    }
 }
 
 /**
@@ -1823,6 +2018,13 @@ void ui_extra_btn_up(void)
             }
             break;
 
+        case UI_PAGE_BLE:
+            if (ble_dev_count > 0) {
+                ble_sel_index = (ble_sel_index - 1 + ble_dev_count) % ble_dev_count;
+                ui_extra_render_ble_page();
+            }
+            break;
+
         case UI_PAGE_SETTINGS:
             if (is_camera_settings_panel_active) {
                 // camera settings panel is active
@@ -1910,6 +2112,13 @@ void ui_extra_btn_down(void)
             if ((wifi_page_index + 1) * WIFI_AP_PER_PAGE < wifi_ap_count) {
                 wifi_page_index++;
                 ui_extra_render_wifi_page();
+            }
+            break;
+
+        case UI_PAGE_BLE:
+            if (ble_dev_count > 0) {
+                ble_sel_index = (ble_sel_index + 1) % ble_dev_count;
+                ui_extra_render_ble_page();
             }
             break;
 
@@ -2242,9 +2451,18 @@ void ui_extra_btn_encoder(void)
     }
 
     if(!is_sd_card_mounted) {
-        /* WiFi page must stay usable without an SD card (re-scan) */
+        /* WiFi / BLE pages must stay usable without an SD card */
         if (current_page == UI_PAGE_WIFI) {
-            ui_extra_redirect_to_wifi_page();
+            ui_extra_redirect_to_wifi_page();   // encoder press = re-scan
+            return;
+        }
+        if (current_page == UI_PAGE_BLE) {
+            if (ble_dev_count > 0) {
+                app_ble_connect(ble_sel_index);   // press = connect selected
+                ui_extra_render_ble_page();
+            } else {
+                ui_extra_redirect_to_ble_page();  // empty list: press = re-scan
+            }
             return;
         }
         switch(current_page) {
@@ -2275,6 +2493,14 @@ void ui_extra_btn_encoder(void)
             break;
         case UI_PAGE_WIFI:
             ui_extra_redirect_to_wifi_page();   // encoder press = re-scan
+            break;
+        case UI_PAGE_BLE:
+            if (ble_dev_count > 0) {
+                app_ble_connect(ble_sel_index);   // press = connect selected
+                ui_extra_render_ble_page();       // refresh status line
+            } else {
+                ui_extra_redirect_to_ble_page();  // empty list: press = re-scan
+            }
             break;
         case UI_PAGE_INTERVAL_CAM:
             if(lv_interval_timer) {

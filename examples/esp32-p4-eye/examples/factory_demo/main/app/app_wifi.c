@@ -13,8 +13,8 @@
 #include "esp_wifi.h"
 #include "esp_netif.h"
 #include "esp_event.h"
-#include "esp_hosted.h"
 
+#include "app_hosted.h"
 #include "app_wifi.h"
 
 static const char *TAG = "app_wifi";
@@ -30,20 +30,13 @@ esp_err_t app_wifi_init(void)
 
     /* Lazy WiFi bring-up: the esp-hosted SDIO link to the on-board C6 is
      * NOT started at boot (CONFIG_ESP_HOSTED_AUTO_CALL_INIT_BEFORE_APP_MAIN=n).
-     * It comes up here, on first use (WiFi page entry or 'wifi' console
-     * command), so boot-time SD card enumeration runs without SDIO traffic
-     * on the shared SDMMC controller. */
-
-    ESP_LOGI(TAG, "Bringing up esp-hosted SDIO link...");
-    if (esp_hosted_init() != 0) {
-        ESP_LOGE(TAG, "esp_hosted_init failed — is the C6 running hosted CP firmware?");
+     * It comes up on first use (WiFi page entry, 'wifi' console command, or
+     * the BLE page) via app_hosted_ensure_link(), so boot-time SD card
+     * enumeration runs without SDIO traffic on the shared SDMMC controller. */
+    if (app_hosted_ensure_link() != ESP_OK) {
+        ESP_LOGE(TAG, "esp-hosted SDIO link bring-up failed");
         return ESP_FAIL;
     }
-    if (esp_hosted_connect_to_slave() != 0) {
-        ESP_LOGE(TAG, "esp_hosted_connect_to_slave failed (SDIO handshake timed out)");
-        return ESP_FAIL;
-    }
-    ESP_LOGI(TAG, "esp-hosted SDIO link up");
 
     /* Standard esp_wifi/netif bring-up (WiFi stack runs remotely on the C6) */
     ESP_LOGI(TAG, "Initializing netif and WiFi STA...");

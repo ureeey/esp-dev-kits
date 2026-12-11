@@ -29,6 +29,7 @@
 
 #include "app_console.h"
 #include "app_wifi.h"
+#include "app_ble.h"
 
 static const char *TAG = "app_console";
 
@@ -142,6 +143,64 @@ static int cmd_wifi(int argc, char **argv)
     return app_wifi_scan();
 }
 
+/*--------------- command: ble ---------------*/
+static int cmd_ble(int argc, char **argv)
+{
+    /* Lazy BLE: bring up SDIO link + BT controller + NimBLE on first use */
+    if (app_ble_init() != ESP_OK) {
+        printf("BLE bring-up failed\n");
+        return 1;
+    }
+
+    const char *sub = (argc >= 2) ? argv[1] : "scan";
+
+    if (strcmp(sub, "scan") == 0) {
+        uint32_t secs = (argc >= 3) ? (uint32_t)atoi(argv[2]) : 5;
+        int n = app_ble_scan(secs * 1000);
+        if (n < 0) {
+            printf("scan failed\n");
+            return 1;
+        }
+        printf("Found %d devices\n", n);
+        for (int i = 0; i < n; i++) {
+            char name[32];
+            uint8_t addr[6];
+            int8_t rssi = 0;
+            if (app_ble_get_dev(i, name, sizeof(name), addr, &rssi)) {
+                printf("%2d. %-18s %02x:%02x:%02x:%02x:%02x:%02x RSSI:%4d\n",
+                       i + 1, name,
+                       addr[5], addr[4], addr[3], addr[2], addr[1], addr[0],
+                       rssi);
+            }
+        }
+        return 0;
+    }
+
+    if (strcmp(sub, "connect") == 0) {
+        int idx = (argc >= 3) ? atoi(argv[2]) - 1 : -1;
+        if (idx < 0 || idx >= app_ble_get_dev_count()) {
+            printf("connect: invalid index (1-based, from the last scan)\n");
+            return 1;
+        }
+        return (app_ble_connect(idx) == ESP_OK) ? 0 : 1;
+    }
+
+    if (strcmp(sub, "disconnect") == 0) {
+        int idx = (argc >= 3) ? atoi(argv[2]) - 1 : -1;
+        return (app_ble_disconnect(idx) == ESP_OK) ? 0 : 1;
+    }
+
+    if (strcmp(sub, "status") == 0) {
+        char buf[64];
+        app_ble_status_str(buf, sizeof(buf));
+        printf("%s\n", buf);
+        return 0;
+    }
+
+    printf("usage: ble [scan [secs]] | connect <n> | disconnect [n] | status\n");
+    return 1;
+}
+
 /*--------------- command table ---------------*/
 static const esp_console_cmd_t s_console_cmds[] = {
     {
@@ -185,6 +244,12 @@ static const esp_console_cmd_t s_console_cmds[] = {
         .help = "WiFi scan (coming soon)",
         .hint = NULL,
         .func = &cmd_wifi,
+    },
+    {
+        .command = "ble",
+        .help = "BLE central: scan scales and connect (lazy bring-up)",
+        .hint = "[scan [secs]] | connect <n> | disconnect [n] | status",
+        .func = &cmd_ble,
     },
 };
 

@@ -22,6 +22,10 @@
 #include "esp_muxer.h"
 #include "mp4_muxer.h"
 
+#include "esp_h264_enc_single.h"      /* encoder iface: open/process/close/del */
+#include "esp_h264_enc_single_hw.h"   /* esp_h264_enc_hw_new */
+#include "esp_h264_alloc.h"           /* esp_h264_aligned_calloc / esp_h264_free */
+
 #include "ui_extra.h"
 #include "app_video.h"
 #include "app_storage.h"
@@ -112,10 +116,23 @@ static const uint32_t photo_resolution_height[PHOTO_RESOLUTION_MAX] = {480, 720,
 
 static uint8_t *jpg_buf = NULL;
 static size_t rx_buffer_size = 0;
+
+/* H264 encoder state (P4 v3.x HW encoder, packed UYVY input) */
+#define H264_RES_WIDTH       1920
+#define H264_RES_HEIGHT      1080
+#define H264_BITRATE         (8 * 1024 * 1024)   /* 8 Mbps */
+#define H264_GOP             30
+#define H264_FPS             30
+#define H264_IN_FRAME_SIZE   (H264_RES_WIDTH * H264_RES_HEIGHT * 2)  /* UYVY */
+
+static esp_h264_enc_handle_t s_h264_enc = NULL;
+static uint8_t *s_h264_out_buf = NULL;
+static uint32_t s_h264_out_size = 0;
+static uint8_t s_spec_buf[512];   /* startcode+SPS+startcode+PPS for the muxer */
 static uint32_t jpg_size = 0;
 
 /* Forward declarations */
-static esp_err_t init_mp4_muxer(void);
+static esp_err_t init_mp4_muxer(uint32_t width, uint32_t height, uint8_t *spec_info, int spec_info_len);
 static esp_err_t deinit_mp4_muxer(void);
 static int get_next_file_number(const char *dir_path);
 static int file_pattern_cb(char *file_name, int len, int slice_idx);
@@ -141,112 +158,6 @@ esp_err_t app_video_stream_set_video_resolution(photo_resolution_t resolution)
              photo_resolution_height[current_resolution]);
     
     return ESP_OK;
-}
-
-/**
- * @brief Process and save a video frame
- * 
- * @param camera_buf Camera buffer containing the image
- * @param width Image width
- * @param height Image height
- * @return ESP_OK on success, error code otherwise
- */
-esp_err_t take_and_save_video(uint8_t *camera_buf, uint32_t width, uint32_t height)
-{
-    esp_err_t ret = ESP_OK;
-    uint8_t *pic_buf = NULL;
-
-    // Maintain consistent frame rate by regulating timing
-    int64_t current_time = esp_timer_get_time();
-    int64_t time_since_last_frame = (current_time - recorder_ctx.last_frame_time) / 1000; // Convert to ms
-    
-    if (recorder_ctx.last_frame_time != 0 && time_since_last_frame < MIN_VIDEO_FRAME_INTERVAL) {
-        // Skip frame processing if frames are coming too quickly
-        // This helps maintain a reasonable minimum interval between frames
-        vTaskDelay(pdMS_TO_TICKS(MIN_VIDEO_FRAME_INTERVAL - time_since_last_frame));
-        current_time = esp_timer_get_time();
-        time_since_last_frame = (current_time - recorder_ctx.last_frame_time) / 1000;
-    }
-    
-    // Update actual FPS measurement (using exponential moving average)
-    if (recorder_ctx.video_frame_count > 1 && time_since_last_frame > 0) {
-        uint32_t instantaneous_fps = 100000 / time_since_last_frame; // FPS x100
-        // Update moving average: 90% previous + 10% new measurement
-        recorder_ctx.actual_fps = (recorder_ctx.actual_fps * 90 + instantaneous_fps * 10) / 100;
-        
-        // Sanity check - keep FPS within reasonable bounds
-        if (recorder_ctx.actual_fps < 500) {  // Min 5 FPS
-            recorder_ctx.actual_fps = 500;
-        } else if (recorder_ctx.actual_fps > 3000) {  // Max 30 FPS
-            recorder_ctx.actual_fps = 3000;
-        }
-    }
-    
-    recorder_ctx.last_frame_time = current_time;
-
-    /* Phase 1: record at the camera's full 1080p directly (H264 rework
-     * in Phase 3 replaces this path entirely). */
-    uint32_t photo_width = width;
-    uint32_t photo_height = height;
-    pic_buf = camera_buf;
-
-    ret = app_image_encode_jpeg(
-        pic_buf,
-        photo_width,
-        photo_height,
-        JPEG_VIDEO_QUALITY,
-        jpg_buf,
-        rx_buffer_size,
-        &jpg_size
-    );
-    
-    if (ret != ESP_OK) {
-        ESP_LOGE(TAG, "JPEG encoding failed: 0x%x", ret);
-        goto cleanup;
-    }
-
-    jpeg_decode_picture_info_t header_info;
-    ret = jpeg_decoder_get_info(jpg_buf, jpg_size, &header_info);
-    if (ret != ESP_OK) {
-        ESP_LOGE(TAG, "Invalid JPEG data: failed to parse header (error %d)", ret);
-        return ret;
-    }
-
-    // Generate frame timestamp based on real time
-    uint32_t frame_time = esp_timer_get_time() / 1000 - recorder_ctx.start_time;
-    
-    // Ensure timestamp never goes backward from previous video timestamp
-    if (frame_time <= recorder_ctx.last_video_pts && recorder_ctx.last_video_pts > 0) {
-        frame_time = recorder_ctx.last_video_pts + 1;
-    }
-    
-    recorder_ctx.last_video_pts = frame_time;
-    ESP_LOGD(TAG, "frame_time: %ld, fps: %ld.%02ld", 
-             frame_time, recorder_ctx.actual_fps/100, recorder_ctx.actual_fps%100);
-
-    xSemaphoreTake(recorder_ctx.recording_mutex, portMAX_DELAY);
-    if (recorder_ctx.recording) {
-        esp_muxer_video_packet_t video_packet = {
-            .data = jpg_buf,
-            .len = jpg_size,
-            .pts = frame_time,
-            .dts = frame_time,
-            .key_frame = (recorder_ctx.video_frame_count % 30 == 0), 
-        };
-        
-        int ret = esp_muxer_add_video_packet(recorder_ctx.muxer, recorder_ctx.video_stream_idx, &video_packet);
-        if (ret != ESP_MUXER_ERR_OK) {
-            ESP_LOGE(TAG, "Failed to add video packet, error: %x", ret);
-        } else {
-            recorder_ctx.video_frame_count++;
-        }
-    }
-    xSemaphoreGive(recorder_ctx.recording_mutex);
-    
-cleanup:
-    // Note: photo_buf is pre-allocated and managed by init/deinit functions, don't free it here
-
-    return ret;
 }
 
 /**
@@ -294,15 +205,54 @@ esp_err_t app_video_stream_start_recording(void)
         ESP_LOGI(TAG, "PCM encoder initialized");
     }
 
-    // Initialize MP4 muxer
-    ret = init_mp4_muxer();
-    if (ret != ESP_OK) {
-        ESP_LOGE(TAG, "Failed to initialize MP4 muxer: 0x%x", ret);
-        if (recorder_ctx.recording_mutex) {
-            vSemaphoreDelete(recorder_ctx.recording_mutex);
-            recorder_ctx.recording_mutex = NULL;
+    /* Initialize the H264 encoder. The muxer opens on the first encoded
+     * frame, because its SPS/PPS codec info only exists after the first
+     * IDR. */
+    if (s_h264_enc == NULL) {
+        esp_h264_enc_cfg_t h264_cfg = {
+            .pic_type = ESP_H264_RAW_FMT_UYVY,   /* packed YUV422, ISP native */
+            .gop = H264_GOP,
+            .fps = H264_FPS,
+            .res = { .width = H264_RES_WIDTH, .height = H264_RES_HEIGHT },
+            .rc = { .bitrate = H264_BITRATE, .qp_min = 18, .qp_max = 40 },
+        };
+        esp_h264_err_t herr = esp_h264_enc_hw_new(&h264_cfg, &s_h264_enc);
+        if (herr != ESP_H264_ERR_OK || s_h264_enc == NULL) {
+            ESP_LOGE(TAG, "h264 hw_new failed: %d", herr);
+            if (recorder_ctx.recording_mutex) {
+                vSemaphoreDelete(recorder_ctx.recording_mutex);
+                recorder_ctx.recording_mutex = NULL;
+            }
+            return ESP_FAIL;
         }
-        return ret;
+        herr = esp_h264_enc_open(s_h264_enc);
+        if (herr != ESP_H264_ERR_OK) {
+            ESP_LOGE(TAG, "h264 open failed: %d", herr);
+            esp_h264_enc_del(s_h264_enc);
+            s_h264_enc = NULL;
+            if (recorder_ctx.recording_mutex) {
+                vSemaphoreDelete(recorder_ctx.recording_mutex);
+                recorder_ctx.recording_mutex = NULL;
+            }
+            return ESP_FAIL;
+        }
+        /* Encoded output buffer: worst case = one input frame, in PSRAM */
+        s_h264_out_buf = esp_h264_aligned_calloc(16, 1, H264_IN_FRAME_SIZE,
+                                                 &s_h264_out_size,
+                                                 MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (s_h264_out_buf == NULL) {
+            ESP_LOGE(TAG, "no PSRAM for h264 output buffer");
+            esp_h264_enc_close(s_h264_enc);
+            esp_h264_enc_del(s_h264_enc);
+            s_h264_enc = NULL;
+            if (recorder_ctx.recording_mutex) {
+                vSemaphoreDelete(recorder_ctx.recording_mutex);
+                recorder_ctx.recording_mutex = NULL;
+            }
+            return ESP_FAIL;
+        }
+        ESP_LOGI(TAG, "H264 encoder ready (UYVY %dx%d, %d kbps)",
+                 H264_RES_WIDTH, H264_RES_HEIGHT, H264_BITRATE / 1024);
     }
 
     // Reset timing variables for new recording
@@ -363,7 +313,18 @@ esp_err_t app_video_stream_stop_recording(void)
     }
 
     recorder_ctx.video_frame_count = 0;
-    
+
+    // Teardown H264 encoder
+    if (s_h264_enc != NULL) {
+        esp_h264_enc_close(s_h264_enc);
+        esp_h264_enc_del(s_h264_enc);
+        s_h264_enc = NULL;
+    }
+    if (s_h264_out_buf != NULL) {
+        esp_h264_free(s_h264_out_buf);
+        s_h264_out_buf = NULL;
+    }
+
     // Deinitialize MP4 muxer
     ret = deinit_mp4_muxer();
     if (ret != ESP_OK) {
@@ -538,13 +499,170 @@ static int file_pattern_cb(char *file_name, int len, int slice_idx)
 }
 
 /**
+ * @brief Extract SPS and PPS NALs from an Annex-B H264 stream
+ *
+ * Builds the codec spec info the MP4 muxer wants:
+ *   startcode + SPS + startcode + PPS
+ *
+ * @param stream Annex-B stream (encoder output of an IDR frame)
+ * @param len    Stream length
+ * @param spec   Output buffer
+ * @param spec_cap Output buffer capacity
+ * @return spec info length, or -1 if SPS/PPS not found
+ */
+static int extract_sps_pps(const uint8_t *stream, uint32_t len,
+                           uint8_t *spec, uint32_t spec_cap)
+{
+    uint32_t i = 0, out = 0;
+    int found_sps = 0, found_pps = 0;
+
+    while (i + 4 <= len && !(found_sps && found_pps)) {
+        uint32_t sc_len = 0;
+        if (stream[i] == 0 && stream[i+1] == 0 && stream[i+2] == 1) {
+            sc_len = 3;
+        } else if (i + 4 <= len && stream[i] == 0 && stream[i+1] == 0 &&
+                   stream[i+2] == 0 && stream[i+3] == 1) {
+            sc_len = 4;
+        }
+        if (sc_len == 0) {
+            i++;
+            continue;
+        }
+        uint32_t nal_start = i + sc_len;
+        uint32_t j = nal_start;
+        while (j + 3 <= len &&
+               !((stream[j] == 0 && stream[j+1] == 0 && stream[j+2] == 1) ||
+                 (stream[j] == 0 && stream[j+1] == 0 && stream[j+2] == 0 && stream[j+3] == 1))) {
+            j++;
+        }
+        uint32_t nal_end = j;
+        if (nal_end > nal_start) {
+            uint8_t ntype = stream[nal_start] & 0x1F;
+            if (ntype == 7 || ntype == 8) {   /* SPS / PPS */
+                if (out + 4 + (nal_end - nal_start) > spec_cap) {
+                    return -1;
+                }
+                spec[out++] = 0; spec[out++] = 0; spec[out++] = 0; spec[out++] = 1;
+                memcpy(spec + out, stream + nal_start, nal_end - nal_start);
+                out += nal_end - nal_start;
+                if (ntype == 7) {
+                    found_sps = 1;
+                } else {
+                    found_pps = 1;
+                }
+            }
+        }
+        i = nal_end;
+    }
+
+    return (found_sps && found_pps) ? (int)out : -1;
+}
+
+/**
+ * @brief Process and save a video frame (H264)
+ *
+ * @param camera_buf Camera buffer containing the frame (packed UYVY)
+ * @param width Image width
+ * @param height Image height
+ * @return ESP_OK on success, error code otherwise
+ */
+esp_err_t take_and_save_video(uint8_t *camera_buf, uint32_t width, uint32_t height)
+{
+    esp_err_t ret = ESP_OK;
+
+    if (s_h264_enc == NULL) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    // Maintain consistent frame rate by regulating timing
+    int64_t current_time = esp_timer_get_time();
+    int64_t time_since_last_frame = (current_time - recorder_ctx.last_frame_time) / 1000;
+
+    if (recorder_ctx.last_frame_time != 0 && time_since_last_frame < MIN_VIDEO_FRAME_INTERVAL) {
+        vTaskDelay(pdMS_TO_TICKS(MIN_VIDEO_FRAME_INTERVAL - time_since_last_frame));
+        current_time = esp_timer_get_time();
+        time_since_last_frame = (current_time - recorder_ctx.last_frame_time) / 1000;
+    }
+
+    // Update actual FPS measurement (using exponential moving average)
+    if (recorder_ctx.video_frame_count > 1 && time_since_last_frame > 0) {
+        uint32_t instantaneous_fps = 100000 / time_since_last_frame; // FPS x100
+        recorder_ctx.actual_fps = (recorder_ctx.actual_fps * 90 + instantaneous_fps * 10) / 100;
+        if (recorder_ctx.actual_fps < 500) {
+            recorder_ctx.actual_fps = 500;
+        } else if (recorder_ctx.actual_fps > 3000) {
+            recorder_ctx.actual_fps = 3000;
+        }
+    }
+    recorder_ctx.last_frame_time = current_time;
+
+    uint32_t frame_time = esp_timer_get_time() / 1000 - recorder_ctx.start_time;
+    if (frame_time <= recorder_ctx.last_video_pts && recorder_ctx.last_video_pts > 0) {
+        frame_time = recorder_ctx.last_video_pts + 1;
+    }
+    recorder_ctx.last_video_pts = frame_time;
+
+    /* Encode: the ISP frame is packed UYVY, the P4 v3.x encoder's input */
+    esp_h264_enc_in_frame_t in_frame = {
+        .raw_data = { .buffer = camera_buf, .len = width * height * 2 },
+        .pts = frame_time,
+    };
+    esp_h264_enc_out_frame_t out_frame = { 0 };
+    out_frame.raw_data.buffer = s_h264_out_buf;
+    out_frame.raw_data.len = s_h264_out_size;
+
+    esp_h264_err_t h264_ret = esp_h264_enc_process(s_h264_enc, &in_frame, &out_frame);
+    if (h264_ret != ESP_H264_ERR_OK) {
+        ESP_LOGE(TAG, "H264 encode failed: %d", h264_ret);
+        return ESP_FAIL;
+    }
+
+    xSemaphoreTake(recorder_ctx.recording_mutex, portMAX_DELAY);
+    if (recorder_ctx.recording) {
+        /* First frame: extract SPS/PPS from the IDR, then open the muxer */
+        if (recorder_ctx.muxer == NULL) {
+            int spec_len = extract_sps_pps(out_frame.raw_data.buffer, out_frame.length,
+                                           s_spec_buf, sizeof(s_spec_buf));
+            if (spec_len < 0) {
+                ESP_LOGE(TAG, "no SPS/PPS in first encoded frame");
+                xSemaphoreGive(recorder_ctx.recording_mutex);
+                return ESP_FAIL;
+            }
+            ret = init_mp4_muxer(width, height, s_spec_buf, spec_len);
+            if (ret != ESP_OK) {
+                ESP_LOGE(TAG, "Failed to initialize MP4 muxer: 0x%x", ret);
+                xSemaphoreGive(recorder_ctx.recording_mutex);
+                return ret;
+            }
+        }
+
+        esp_muxer_video_packet_t video_packet = {
+            .data = out_frame.raw_data.buffer,
+            .len = out_frame.length,
+            .pts = frame_time,
+            .dts = frame_time,
+            .key_frame = (out_frame.frame_type == ESP_H264_FRAME_TYPE_IDR),
+        };
+
+        int mux_ret = esp_muxer_add_video_packet(recorder_ctx.muxer, recorder_ctx.video_stream_idx, &video_packet);
+        if (mux_ret != ESP_MUXER_ERR_OK) {
+            ESP_LOGE(TAG, "Failed to add video packet, error: %x", mux_ret);
+        } else {
+            recorder_ctx.video_frame_count++;
+        }
+    }
+    xSemaphoreGive(recorder_ctx.recording_mutex);
+
+    return ret;
+}
+/**
  * @brief Initialize MP4 muxer
  * 
  * @return ESP_OK on success, error code otherwise
  */
-static esp_err_t init_mp4_muxer(void)
+static esp_err_t init_mp4_muxer(uint32_t width, uint32_t height, uint8_t *spec_info, int spec_info_len)
 {
-    ESP_LOGI(TAG, "Initializing MP4 muxer");
+    ESP_LOGI(TAG, "Initializing MP4 muxer (H264 %" PRIu32 "x%" PRIu32 ")", width, height);
     
     // Register MP4 muxer
     mp4_muxer_register();
@@ -565,12 +683,14 @@ static esp_err_t init_mp4_muxer(void)
         return ESP_FAIL;
     }
     
-    // Add video stream
+    // Add video stream (H264: needs SPS/PPS as codec spec info)
     esp_muxer_video_stream_info_t video_stream = {
-        .width = photo_resolution_width[current_resolution],
-        .height = photo_resolution_height[current_resolution],
+        .width = width,
+        .height = height,
         .fps = VIDEO_FRAME_RATE,
-        .codec = ESP_MUXER_VDEC_MJPEG,  
+        .codec = ESP_MUXER_VDEC_H264,
+        .codec_spec_info = spec_info,
+        .spec_info_len = spec_info_len,
     };
     int ret = esp_muxer_add_video_stream(recorder_ctx.muxer, &video_stream, &recorder_ctx.video_stream_idx);
     if (ret != ESP_MUXER_ERR_OK) {
@@ -824,9 +944,10 @@ static void audio_capture_encode_task(void *pvParameters)
                     }
                 }
                 
-                // Add audio packet to muxer
+                // Add audio packet to muxer (skip until the muxer opens on
+                // the first video frame)
                 xSemaphoreTake(recorder_ctx.recording_mutex, portMAX_DELAY);
-                if (recorder_ctx.recording) {
+                if (recorder_ctx.recording && recorder_ctx.muxer != NULL) {
                     esp_muxer_audio_packet_t audio_packet = {
                         .data = enc_data,
                         .len = out_frame.encoded_bytes,

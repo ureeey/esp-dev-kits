@@ -91,6 +91,10 @@ static StaticTask_t ble_scan_tcb;
 
 static lv_obj_t *placeholder_label = NULL;    // ALL-IN-ONE / TEMP / WEIGHT
 
+/* Current recording codec shown on the video page (Phase 3 -> "H264") */
+#define VIDEO_RECORD_CODEC_STR "H264"
+static lv_obj_t *video_codec_label = NULL;
+
 static const char *wifi_level_str(int rssi)
 {
     if (rssi >= -60) {
@@ -901,6 +905,11 @@ void ui_extra_clear_page(void)
         lv_obj_add_flag(placeholder_label, LV_OBJ_FLAG_HIDDEN);
     }
 
+    // Hide video codec label if it exists
+    if (video_codec_label != NULL) {
+        lv_obj_add_flag(video_codec_label, LV_OBJ_FLAG_HIDDEN);
+    }
+
     // Hide version page label if it exists
     if (version_page_label != NULL) {
         lv_obj_add_flag(version_page_label, LV_OBJ_FLAG_HIDDEN);
@@ -1032,6 +1041,22 @@ static void ui_extra_redirect_to_video_mode_page(void)
     } else {
         lv_obj_clear_flag(ui_ImageCanvasNOSDcard, LV_OBJ_FLAG_HIDDEN);
     }
+
+    /* Codec indicator (MJPEG -> H264 in Phase 3) */
+    if (video_codec_label == NULL) {
+        video_codec_label = lv_label_create(ui_ScreenCamera);
+        lv_obj_set_style_text_font(video_codec_label, &lv_font_montserrat_16, 0);
+        lv_obj_set_style_text_color(video_codec_label, lv_color_hex(0x000000), 0);
+        lv_obj_set_style_bg_color(video_codec_label, lv_color_hex(0xFFFFFF), 0);
+        lv_obj_set_style_bg_opa(video_codec_label, LV_OPA_60, 0);
+        lv_obj_set_style_pad_all(video_codec_label, 4, 0);
+        lv_obj_set_style_radius(video_codec_label, 4, 0);
+        lv_obj_align(video_codec_label, LV_ALIGN_BOTTOM_MID, 0, -6);
+    }
+    char codec_buf[32];
+    snprintf(codec_buf, sizeof(codec_buf), "Codec: %s", VIDEO_RECORD_CODEC_STR);
+    lv_label_set_text(video_codec_label, codec_buf);
+    lv_obj_clear_flag(video_codec_label, LV_OBJ_FLAG_HIDDEN);
 }
 
 /**

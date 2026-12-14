@@ -86,7 +86,12 @@ esp_err_t app_image_process_scale_crop(
         .in.block_h = crop_height,
         .in.block_offset_x = (in_width - crop_width) / 2,
         .in.block_offset_y = (in_height - crop_height) / 2,
-        .in.srm_cm = PPA_SRM_COLOR_MODE_RGB565,
+        /* Camera frames are packed UYVY (YUV422) now - the ISP output and
+         * the native input of the P4 v3.x H264 encoder. PPA converts to
+         * RGB565 for the LCD canvas. */
+        .in.srm_cm = PPA_SRM_COLOR_MODE_YUV422_UYVY,
+        .in.yuv_range = PPA_COLOR_RANGE_FULL,
+        .in.yuv_std = PPA_COLOR_CONV_STD_RGB_YUV_BT601,
         .out.buffer = out_buf,
         .out.buffer_size = out_buf_size,
         .out.pic_w = out_width,

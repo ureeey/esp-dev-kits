@@ -8,7 +8,6 @@
 
 #include "ui_extra.h"
 #include "app_video_stream.h"
-#include "app_album.h"
 #include "app_control.h"
 
 /* Private definitions */
@@ -26,18 +25,7 @@ static int knob_step_threshold = 3;  // threshold for knob step counter
 
 /* Private function prototypes */
 static void btn_handler(void *arg, void *data);
-static void handle_knob_rotation(int direction, void (*action_camera)(void), void (*action_main)(void), void (*action_settings)(void));
-
-/* Helper functions for camera actions */
-static void camera_decrease_magnification(void)
-{
-    app_extra_set_magnification_factor(app_extra_get_magnification_factor() - 1);
-}
-
-static void camera_increase_magnification(void)
-{
-    app_extra_set_magnification_factor(app_extra_get_magnification_factor() + 1);
-}
+static void handle_knob_rotation(int direction, void (*action_main)(void), void (*action_settings)(void));
 
 /* Button handler implementation */
 static void btn_handler(void *arg, void *data)
@@ -55,27 +43,19 @@ static void btn_handler(void *arg, void *data)
         case BSP_BUTTON_1:
             ui_extra_btn_menu();
             break;
-            
+
         case BSP_BUTTON_2:
             ui_extra_btn_up();
-            if (ui_extra_get_current_page() == UI_PAGE_ALBUM && 
-                lv_obj_has_flag(ui_PanelImageScreenAlbumDelete, LV_OBJ_FLAG_HIDDEN)) {
-                app_album_prev_image();
-            }
             break;
-            
+
         case BSP_BUTTON_3:
             ui_extra_btn_down();
-            if (ui_extra_get_current_page() == UI_PAGE_ALBUM && 
-                lv_obj_has_flag(ui_PanelImageScreenAlbumDelete, LV_OBJ_FLAG_HIDDEN)) {
-                app_album_next_image();
-            }
             break;
-            
+
         case BSP_BUTTON_ED:
             ui_extra_btn_encoder();
             break;
-            
+
         default:
             ESP_LOGW(TAG, "Unknown button ID: %d", button_id);
             break;
@@ -85,40 +65,35 @@ static void btn_handler(void *arg, void *data)
 }
 
 /* Helper function to handle knob rotation */
-static void handle_knob_rotation(int direction, void (*action_camera)(void), void (*action_main)(void), void (*action_settings)(void))
+static void handle_knob_rotation(int direction, void (*action_main)(void), void (*action_settings)(void))
 {
-    if (ui_extra_get_current_page() == UI_PAGE_ALBUM || 
-        ui_extra_get_current_page() == UI_PAGE_USB_DISK) {
+    if (ui_extra_get_current_page() == UI_PAGE_USB_DISK) {
         return;
     }
 
     int64_t current_time = esp_timer_get_time() / 1000;  // get current time in milliseconds
-    
+
     // Check for timeout or direction change
     if (current_time - knob_last_time > knob_timeout_ms || knob_last_direction == -direction) {
         // Timeout or direction change, reset counter
         knob_step_counter = 0;
         knob_last_direction = direction;
     }
-    
+
     // Increment step counter
     knob_step_counter++;
     knob_last_time = current_time;
-    
+
     // Trigger action when accumulated steps reach threshold
     if (knob_step_counter >= knob_step_threshold) {
         knob_step_counter = 0;  // Reset counter
-        
+
         ESP_LOGD(TAG, "Continuous rotation detected: %d steps, value %d", knob_step_counter, direction);
-        
+
         bsp_display_lock(0);
-        if (ui_extra_get_current_page() == UI_PAGE_CAMERA || 
-            ui_extra_get_current_page() == UI_PAGE_INTERVAL_CAM || 
-            ui_extra_get_current_page() == UI_PAGE_VIDEO_MODE ||
-            ui_extra_get_current_page() == UI_PAGE_AI_DETECT) {
-            action_camera();
-        } else if (ui_extra_get_current_page() == UI_PAGE_MAIN ||
-                   ui_extra_get_current_page() == UI_PAGE_WIFI) {
+        if (ui_extra_get_current_page() == UI_PAGE_MAIN ||
+            ui_extra_get_current_page() == UI_PAGE_WIFI ||
+            ui_extra_get_current_page() == UI_PAGE_BLE) {
             action_main();
         } else if (ui_extra_get_current_page() == UI_PAGE_SETTINGS) {
             action_settings();
@@ -132,7 +107,6 @@ static void knob_right_cb(void *arg, void *data)
 {
     handle_knob_rotation(
         -1,
-        camera_decrease_magnification,
         ui_extra_btn_up,
         ui_extra_btn_right
     );
@@ -142,7 +116,6 @@ static void knob_left_cb(void *arg, void *data)
 {
     handle_knob_rotation(
         1,
-        camera_increase_magnification,
         ui_extra_btn_down,
         ui_extra_btn_left
     );

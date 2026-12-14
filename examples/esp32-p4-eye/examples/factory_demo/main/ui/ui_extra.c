@@ -27,7 +27,6 @@
 #include "bsp/esp-bsp.h"
 
 #include "app_storage.h"
-#include "app_album.h"
 #include "app_video_stream.h"
 #include "app_isp.h"
 #include "app_wifi.h"
@@ -41,15 +40,6 @@
 #define IMG_ZOOM_FACTOR     2.4
 #define IMG_ZOOM_OFFSET     -80
 
-#define MIN_INTERVAL_TIME   5
-#define MAX_INTERVAL_TIME   120
-#define INTERVAL_TIME_STEP  5
-#define MAX_MAGNIFICATION_FACTOR 4
-#define MIN_MAGNIFICATION_FACTOR 1
-
-#define DEFAULT_MAGNIFICATION_FACTOR 1
-#define DEFAULT_INTERVAL_TIME 30
-#define DEFAULT_SAVED_PHOTO_COUNT 0
 
 static const char * TAG = "ui_extra";
 
@@ -65,14 +55,6 @@ static bool is_camera_settings_panel_active = false;
 
 static bool is_ui_init = false;
 
-// AI Detection Mode variables
-static ai_detect_mode_t current_ai_detect_mode = AI_DETECT_PEDESTRIAN;
-static lv_obj_t *ai_mode_label = NULL;
-
-// UI settings
-static uint16_t magnification_factor = DEFAULT_MAGNIFICATION_FACTOR;
-static uint16_t interval_time = DEFAULT_INTERVAL_TIME;
-static uint16_t saved_photo_count = DEFAULT_SAVED_PHOTO_COUNT;
 static uint32_t video_recording_seconds = 0;
 
 static uint32_t contrast_percent = DEFAULT_CONTRAST_PERCENT;
@@ -107,6 +89,8 @@ static TaskHandle_t ble_scan_task_handle = NULL;
 static StackType_t *ble_scan_stack = NULL;    // PSRAM, allocated once
 static StaticTask_t ble_scan_tcb;
 
+static lv_obj_t *placeholder_label = NULL;    // ALL-IN-ONE / TEMP / WEIGHT
+
 static const char *wifi_level_str(int rssi)
 {
     if (rssi >= -60) {
@@ -123,9 +107,6 @@ static lv_coord_t btn_width = 0;
 static lv_coord_t btn_height = 0;
 
 // Timers
-static lv_timer_t *lv_popup_timer = NULL;
-static lv_timer_t *lv_additional_photo_timer = NULL;
-static lv_timer_t *lv_interval_timer = NULL;
 static lv_timer_t *lv_video_timer = NULL;
 static lv_timer_t *lv_usb_disk_timer = NULL;
 
@@ -159,11 +140,10 @@ typedef struct {
 } PageMapping;
 
 static const PageMapping page_map[] = {
-    {"CAMERA", UI_PAGE_CAMERA},
-    {"INTERVAL CAM", UI_PAGE_INTERVAL_CAM},
+    {"ALL-IN-ONE", UI_PAGE_ALL_IN_ONE},
     {"VIDEO MODE", UI_PAGE_VIDEO_MODE},
-    {"AI DETECT", UI_PAGE_AI_DETECT},
-    {"ALBUM", UI_PAGE_ALBUM},
+    {"TEMP", UI_PAGE_TEMP},
+    {"WEIGHT", UI_PAGE_WEIGHT},
     {"USB DISK", UI_PAGE_USB_DISK},
     {"SETTINGS", UI_PAGE_SETTINGS},
     {"VERSION", UI_PAGE_VERSION},
@@ -174,19 +154,16 @@ static const PageMapping page_map[] = {
 
 /* Forward declarations */
 static void ui_extra_redirect_to_main_page(void);
-static void ui_extra_redirect_to_camera_page(void);
-static void ui_extra_redirect_to_interval_camera_page(void);
+static void ui_extra_redirect_to_all_in_one_page(void);
 static void ui_extra_redirect_to_video_mode_page(void);
-static void ui_extra_redirect_to_album_page(void);
+static void ui_extra_redirect_to_temp_page(void);
+static void ui_extra_redirect_to_weight_page(void);
 static void ui_extra_redirect_to_usb_disk_page(void);
 static void ui_extra_redirect_to_settings_page(void);
 static void ui_extra_redirect_to_version_page(void);
 static void ui_extra_redirect_to_wifi_page(void);
 static void ui_extra_redirect_to_ble_page(void);
 static void ui_extra_clear_popup_window(void);
-static void ui_extra_focus_on_picture_delete(void);
-static void ui_extra_update_ai_detect_mode_label(void);
-static void ui_extra_change_ai_detect_mode(ai_detect_mode_t mode);
 
 /*-------------------------------------------------*/
 /* Settings Management Functions                    */
@@ -198,10 +175,8 @@ static void ui_extra_change_ai_detect_mode(ai_detect_mode_t mode);
 static void save_current_settings(void)
 {
     settings_info_t *settings = &current_settings;
-    uint16_t interval = interval_time;
-    uint16_t magnify = magnification_factor;
-    
-    app_storage_save_settings(settings, interval, magnify);
+
+    app_storage_save_settings(settings);
 }
 
 /**
@@ -502,6 +477,44 @@ static lv_obj_t * create_text_button(lv_obj_t *parent, const char *btn_text, con
 }
 
 /**
+ * @brief Create a word-only menu button (no icon, larger text)
+ * @param parent Parent object
+ * @param btn_text Button text (used as user data and label)
+ * @return Created button object
+ */
+static lv_obj_t * create_word_button(lv_obj_t *parent, const char *btn_text) {
+    if (!parent || !btn_text) {
+        ESP_LOGW(TAG, "Invalid parameters for create_word_button");
+        return NULL;
+    }
+
+    lv_obj_t * btn = lv_btn_create(parent);
+
+    lv_obj_set_user_data(btn, (void *)btn_text);
+
+    lv_obj_set_style_bg_opa(btn, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_opa(btn, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(btn, 0, 0);
+    lv_obj_set_style_shadow_width(btn, 0, 0);
+    lv_obj_set_style_shadow_spread(btn, 0, 0);
+    lv_obj_set_style_shadow_opa(btn, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_shadow_ofs_x(btn, 0, 0);
+    lv_obj_set_style_shadow_ofs_y(btn, 0, 0);
+
+    lv_obj_set_width(btn, lv_pct(100));
+    lv_obj_set_height(btn, 30);
+
+    lv_obj_t * label = lv_label_create(btn);
+    lv_label_set_text(label, btn_text);
+    lv_obj_set_style_text_font(label, &lv_font_montserrat_20, 0);
+    lv_obj_set_style_text_color(label, lv_color_hex(0x000000), 0);
+    lv_obj_align(label, LV_ALIGN_CENTER, 0, 0);
+    lv_obj_add_flag(label, LV_OBJ_FLAG_FLOATING);
+
+    return btn;
+}
+
+/**
  * @brief Update settings focus
  * @param new_item New selected item index
  */
@@ -634,13 +647,13 @@ static void scroll_end_event_cb(lv_event_t * e)
                     lv_obj_clear_flag(info_label, LV_OBJ_FLAG_HIDDEN);
                 }
 
-                if(strcmp(btn_text, "CAMERA") == 0) {
-                    lv_obj_align(info_label, LV_ALIGN_CENTER, -9, 50);
-                } else if(strcmp(btn_text, "INTERVAL CAM") == 0) {
-                    lv_obj_align(info_label, LV_ALIGN_CENTER, -12, 45);
+                if(strcmp(btn_text, "ALL-IN-ONE") == 0) {
+                    lv_obj_align(info_label, LV_ALIGN_CENTER, -9, 45);
                 } else if(strcmp(btn_text, "VIDEO MODE") == 0) {
                     lv_obj_align(info_label, LV_ALIGN_CENTER, -9, 45);
-                } else if(strcmp(btn_text, "ALBUM") == 0) {
+                } else if(strcmp(btn_text, "TEMP") == 0) {
+                    lv_obj_align(info_label, LV_ALIGN_CENTER, -9, 55);
+                } else if(strcmp(btn_text, "WEIGHT") == 0) {
                     lv_obj_align(info_label, LV_ALIGN_CENTER, -9, 55);
                 } else if(strcmp(btn_text, "USB DISK") == 0) {
                     lv_obj_align(info_label, LV_ALIGN_CENTER, -7, 60);
@@ -693,66 +706,6 @@ static void scroll_end_event_cb(lv_event_t * e)
 /*-------------------------------------------------*/
 
 /**
- * @brief Popup timer callback
- * @param timer Timer object
- */
-static void pop_up_timer_callback(lv_timer_t * timer)
-{
-    if(timer->user_data == ui_PanelCanvasPopupCamera) {
-        lv_obj_add_flag(ui_PanelCanvasPopupCamera, LV_OBJ_FLAG_HIDDEN);
-    
-        lv_obj_clear_flag(ui_PanelCanvasMaskCamera, LV_OBJ_FLAG_HIDDEN);
-        lv_obj_clear_flag(ui_LabelCanvasFactor, LV_OBJ_FLAG_HIDDEN);
-        lv_obj_clear_flag(ui_LabelCanvas2X, LV_OBJ_FLAG_HIDDEN);
-        lv_obj_clear_flag(ui_LabelCanvas3X, LV_OBJ_FLAG_HIDDEN);
-        lv_obj_clear_flag(ui_ImageCanvasMenu, LV_OBJ_FLAG_HIDDEN);
-        
-        is_sd_card_mounted ? lv_obj_clear_flag(ui_ImageCanvasSDcard, LV_OBJ_FLAG_HIDDEN) : lv_obj_clear_flag(ui_ImageCanvasNOSDcard, LV_OBJ_FLAG_HIDDEN);
-
-    } else if(timer->user_data == ui_PanelCanvasPopupCameraInterval) {
-        lv_obj_add_flag(ui_PanelCanvasPopupCameraInterval, LV_OBJ_FLAG_HIDDEN);
-
-        lv_obj_clear_flag(ui_PanelCanvasMaskCameraInterval, LV_OBJ_FLAG_HIDDEN);
-        lv_obj_clear_flag(ui_LabelCanvasFactor, LV_OBJ_FLAG_HIDDEN);
-        lv_obj_clear_flag(ui_LabelCanvas5mplus, LV_OBJ_FLAG_HIDDEN);
-        lv_obj_clear_flag(ui_LabelCanvas5mSub, LV_OBJ_FLAG_HIDDEN);
-        lv_obj_clear_flag(ui_ImageCanvasMenu, LV_OBJ_FLAG_HIDDEN);
-        lv_obj_clear_flag(ui_LabelCanvasInvervalTime, LV_OBJ_FLAG_HIDDEN);
-
-        is_sd_card_mounted ? lv_obj_clear_flag(ui_ImageCanvasSDcard, LV_OBJ_FLAG_HIDDEN) : lv_obj_clear_flag(ui_ImageCanvasNOSDcard, LV_OBJ_FLAG_HIDDEN);
-
-    } else if(timer->user_data == ui_PanelCanvasPopupVideoMode) {
-        lv_obj_add_flag(ui_PanelCanvasPopupVideoMode, LV_OBJ_FLAG_HIDDEN);
-
-        lv_obj_clear_flag(ui_PanelCanvasMaskVideoMode, LV_OBJ_FLAG_HIDDEN);
-        lv_obj_clear_flag(ui_ImageCanvasMenu, LV_OBJ_FLAG_HIDDEN);
-        lv_obj_clear_flag(ui_LabelCanvas2X, LV_OBJ_FLAG_HIDDEN);
-        lv_obj_clear_flag(ui_LabelCanvas3X, LV_OBJ_FLAG_HIDDEN);
-        lv_obj_clear_flag(ui_LabelCanvasFactor, LV_OBJ_FLAG_HIDDEN);
-
-        is_sd_card_mounted ? lv_obj_clear_flag(ui_ImageCanvasSDcard, LV_OBJ_FLAG_HIDDEN) : lv_obj_clear_flag(ui_ImageCanvasNOSDcard, LV_OBJ_FLAG_HIDDEN);
-    } else if(timer->user_data == ui_PanelCanvasPopupAICamera) {
-        lv_obj_add_flag(ui_PanelCanvasPopupAICamera, LV_OBJ_FLAG_HIDDEN);
-
-        lv_obj_clear_flag(ui_PanelCanvasMaskAICamera, LV_OBJ_FLAG_HIDDEN);
-        lv_obj_clear_flag(ui_LabelCanvasFactor, LV_OBJ_FLAG_HIDDEN);
-        lv_obj_clear_flag(ui_ImageCanvasUp, LV_OBJ_FLAG_HIDDEN);
-        lv_obj_clear_flag(ui_ImageCanvasDown, LV_OBJ_FLAG_HIDDEN);
-        lv_obj_clear_flag(ui_ImageCanvasMenu, LV_OBJ_FLAG_HIDDEN);
-        
-        // Show AI mode label after popup disappears
-        if (ai_mode_label != NULL) {
-            lv_obj_clear_flag(ai_mode_label, LV_OBJ_FLAG_HIDDEN);
-        }
-    }
-
-    if(lv_popup_timer){
-        lv_timer_del(lv_popup_timer);
-        lv_popup_timer = NULL;
-    }
-}
-
-/**
  * @brief USB disk timer callback
  * @param timer Timer object
  */
@@ -783,49 +736,6 @@ static void video_timer_callback(lv_timer_t * timer)
         lv_label_set_text_fmt(ui_LabelRedDotTime, "%02lu:%02lu:%02lu", hours, minutes, seconds);
     } else {
         lv_label_set_text_fmt(ui_LabelRedDotTime, "%02lu:%02lu", minutes, seconds);
-    }
-}
-
-/**
- * @brief Interval timer callback
- * @param timer Timer object
- */
-static void interval_timer_callback(lv_timer_t * timer)
-{
-    lv_obj_add_flag(ui_PanelInrervalTimePrompt, LV_OBJ_FLAG_HIDDEN);
-
-    if(lv_interval_timer){
-        lv_timer_del(lv_interval_timer);
-        lv_interval_timer = NULL;
-    }
-}
-
-/**
- * @brief Additional photo popup callback
- * @param timer Timer object
- */
-static void pop_up_additional_photo_callback(lv_timer_t * timer)
-{
-    if(timer->user_data == ui_PanelCanvasPopupIntervalTimerWarning) {
-        lv_obj_add_flag(ui_PanelCanvasPopupIntervalTimerWarning, LV_OBJ_FLAG_HIDDEN);
-
-        app_video_stream_start_interval_photo(interval_time);
-    } else if (timer->user_data == ui_PanelCanvasPopupIntervalTimerWarningEnd) {
-        lv_obj_add_flag(ui_PanelCanvasPopupIntervalTimerWarningEnd, LV_OBJ_FLAG_HIDDEN);
-    }
-
-    lv_obj_clear_flag(ui_PanelCanvasMaskCameraInterval, LV_OBJ_FLAG_HIDDEN);
-    lv_obj_clear_flag(ui_LabelCanvasFactor, LV_OBJ_FLAG_HIDDEN);
-    lv_obj_clear_flag(ui_LabelCanvas5mplus, LV_OBJ_FLAG_HIDDEN);
-    lv_obj_clear_flag(ui_LabelCanvas5mSub, LV_OBJ_FLAG_HIDDEN);
-    lv_obj_clear_flag(ui_ImageCanvasMenu, LV_OBJ_FLAG_HIDDEN);
-    lv_obj_clear_flag(ui_LabelCanvasInvervalTime, LV_OBJ_FLAG_HIDDEN);
-
-    is_sd_card_mounted ? lv_obj_clear_flag(ui_ImageCanvasSDcard, LV_OBJ_FLAG_HIDDEN) : lv_obj_clear_flag(ui_ImageCanvasNOSDcard, LV_OBJ_FLAG_HIDDEN);
-    
-    if(lv_additional_photo_timer){
-        lv_timer_del(lv_additional_photo_timer);
-        lv_additional_photo_timer = NULL;
     }
 }
 
@@ -877,27 +787,25 @@ static void lv_scroll_create(void)
     lv_label_set_text(info_label, "");  
 
     const char* btn_texts[] = {
-        "CAMERA", "INTERVAL CAM", "VIDEO MODE", "AI DETECT","ALBUM",
+        "ALL-IN-ONE", "VIDEO MODE", "TEMP", "WEIGHT",
         "USB DISK", "SETTINGS", "VERSION", "WIFI", "BLE"
     };
 
     // Define the image source for each button (NULL = symbol button)
     const void* img_srcs[] = {
-        &ui_img_camera_big_png,
-        &ui_img_interval_big_png,
-        &ui_img_video_big_png,
-        &ui_img_ai_detect_png,
-        &ui_img_album_big_png,
-        &ui_img_usb_big_png,
-        &ui_img_settings_big_png,
-        NULL,
-        NULL,
-        NULL,
+        NULL, &ui_img_video_big_png, NULL, NULL,
+        &ui_img_usb_big_png, &ui_img_settings_big_png, NULL, NULL, NULL
     };
 
-    // LVGL built-in symbols for symbol buttons (index matches img_srcs)
+    // LVGL built-in symbols for symbol buttons (index matches img_srcs);
+    // NULL for both img and symbol = word-only button (larger text)
     const char* btn_symbols[] = {
-        NULL, NULL, NULL, NULL, NULL, NULL, NULL,
+        NULL,                 // ALL-IN-ONE (word button)
+        NULL,                 // VIDEO MODE
+        NULL,                 // TEMP (word button)
+        NULL,                 // WEIGHT (word button)
+        NULL,                 // USB DISK
+        NULL,                 // SETTINGS
         LV_SYMBOL_LIST,       // VERSION
         LV_SYMBOL_WIFI,       // WIFI
         LV_SYMBOL_BLUETOOTH,  // BLE
@@ -906,7 +814,12 @@ static void lv_scroll_create(void)
     // Use a loop to create all buttons
     lv_obj_t *btn = NULL;
     for (int i = 0; i < sizeof(btn_texts)/sizeof(btn_texts[0]); i++) {
-        if (img_srcs[i] == NULL) {
+        if (img_srcs[i] == NULL && btn_symbols[i] == NULL) {
+            btn = create_word_button(
+                scroll_cont,
+                btn_texts[i]
+            );
+        } else if (img_srcs[i] == NULL) {
             btn = create_text_button(
                 scroll_cont,
                 btn_texts[i],
@@ -983,9 +896,9 @@ void ui_extra_clear_page(void)
         lv_obj_add_flag(main_bg, LV_OBJ_FLAG_HIDDEN);
     }
     
-    // Hide AI mode label if it exists
-    if (ai_mode_label != NULL) {
-        lv_obj_add_flag(ai_mode_label, LV_OBJ_FLAG_HIDDEN);
+    // Hide placeholder page label if it exists
+    if (placeholder_label != NULL) {
+        lv_obj_add_flag(placeholder_label, LV_OBJ_FLAG_HIDDEN);
     }
 
     // Hide version page label if it exists
@@ -1012,34 +925,11 @@ void ui_extra_clear_page(void)
  */
 static void ui_extra_clear_popup_window(void)
 {
-    if(!lv_obj_has_flag(ui_PanelCanvasPopupCamera, LV_OBJ_FLAG_HIDDEN) || 
-       !lv_obj_has_flag(ui_PanelCanvasPopupCameraInterval, LV_OBJ_FLAG_HIDDEN) ||
-       !lv_obj_has_flag(ui_PanelCanvasPopupVideoMode, LV_OBJ_FLAG_HIDDEN) ||
-       !lv_obj_has_flag(ui_PanelCanvasPopupSDWarning, LV_OBJ_FLAG_HIDDEN) ||
-       !lv_obj_has_flag(ui_PanelCanvasPopupIntervalTimerWarning, LV_OBJ_FLAG_HIDDEN) ||
-       !lv_obj_has_flag(ui_PanelCanvasPopupIntervalTimerWarningEnd, LV_OBJ_FLAG_HIDDEN) ||
-       !lv_obj_has_flag(ui_PanelCanvasPopupAICamera, LV_OBJ_FLAG_HIDDEN)) {
+    if(!lv_obj_has_flag(ui_PanelCanvasPopupVideoMode, LV_OBJ_FLAG_HIDDEN) ||
+       !lv_obj_has_flag(ui_PanelCanvasPopupSDWarning, LV_OBJ_FLAG_HIDDEN)) {
 
-            if(lv_popup_timer) {
-                lv_timer_ready(lv_popup_timer);
-            }
-
-            if(lv_additional_photo_timer) {
-                lv_timer_ready(lv_additional_photo_timer);
-            }
-
-            lv_obj_add_flag(ui_PanelCanvasPopupCamera, LV_OBJ_FLAG_HIDDEN);
-            lv_obj_add_flag(ui_PanelCanvasPopupCameraInterval, LV_OBJ_FLAG_HIDDEN);
             lv_obj_add_flag(ui_PanelCanvasPopupVideoMode, LV_OBJ_FLAG_HIDDEN);
             lv_obj_add_flag(ui_PanelCanvasPopupSDWarning, LV_OBJ_FLAG_HIDDEN);
-            lv_obj_add_flag(ui_PanelCanvasPopupIntervalTimerWarning, LV_OBJ_FLAG_HIDDEN);
-            lv_obj_add_flag(ui_PanelCanvasPopupIntervalTimerWarningEnd, LV_OBJ_FLAG_HIDDEN);
-            lv_obj_add_flag(ui_PanelCanvasPopupAICamera, LV_OBJ_FLAG_HIDDEN);
-            
-            // Make sure AI mode label is visible when in AI detect page and popup is cleared
-            if (current_page == UI_PAGE_AI_DETECT && ai_mode_label != NULL) {
-                lv_obj_clear_flag(ai_mode_label, LV_OBJ_FLAG_HIDDEN);
-            }
     }
 }
 
@@ -1066,33 +956,60 @@ static void ui_extra_redirect_to_main_page(void)
 }
 
 /**
- * @brief Redirect to camera page
+ * @brief Show the shared "coming soon" placeholder page
+ *        (ALL-IN-ONE / TEMP / WEIGHT are reserved features)
+ * @param title Page title
  */
-static void ui_extra_redirect_to_camera_page(void)
+static void ui_extra_show_placeholder_page(const char *title)
 {
-    current_page = UI_PAGE_CAMERA;
-
     ui_extra_clear_page();
 
-    lv_obj_clear_flag(ui_PanelCanvasPopupCamera, LV_OBJ_FLAG_HIDDEN);
-    if(!lv_popup_timer){
-        lv_popup_timer = lv_timer_create(pop_up_timer_callback, 5000, ui_PanelCanvasPopupCamera);
+    if (placeholder_label == NULL) {
+        placeholder_label = lv_label_create(ui_ScreenCamera);
+        lv_obj_set_style_text_font(placeholder_label, &lv_font_montserrat_16, 0);
+        lv_obj_set_style_text_color(placeholder_label, lv_color_hex(0x000000), 0);
+        lv_obj_set_style_bg_color(placeholder_label, lv_color_hex(0xFFFFFF), 0);
+        lv_obj_set_style_bg_opa(placeholder_label, LV_OPA_80, 0);
+        lv_obj_set_style_pad_all(placeholder_label, 15, 0);
+        lv_obj_set_style_radius(placeholder_label, 8, 0);
+        lv_obj_align(placeholder_label, LV_ALIGN_CENTER, 0, 0);
+    }
+
+    char buf[64];
+    snprintf(buf, sizeof(buf), "%s\nComing soon", title);
+    lv_label_set_text(placeholder_label, buf);
+
+    lv_obj_clear_flag(placeholder_label, LV_OBJ_FLAG_HIDDEN);
+    if (main_bg != NULL) {
+        lv_obj_clear_flag(main_bg, LV_OBJ_FLAG_HIDDEN);   // info page: gray backdrop
     }
 }
 
 /**
- * @brief Redirect to interval camera page
+ * @brief Redirect to ALL-IN-ONE page (reserved)
  */
-static void ui_extra_redirect_to_interval_camera_page(void)
+static void ui_extra_redirect_to_all_in_one_page(void)
 {
-    current_page = UI_PAGE_INTERVAL_CAM;
+    current_page = UI_PAGE_ALL_IN_ONE;
+    ui_extra_show_placeholder_page("ALL-IN-ONE");
+}
 
-    ui_extra_clear_page();
+/**
+ * @brief Redirect to TEMP page (reserved)
+ */
+static void ui_extra_redirect_to_temp_page(void)
+{
+    current_page = UI_PAGE_TEMP;
+    ui_extra_show_placeholder_page("TEMP");
+}
 
-    lv_obj_clear_flag(ui_PanelCanvasPopupCameraInterval, LV_OBJ_FLAG_HIDDEN);
-    if(!lv_popup_timer){
-        lv_popup_timer = lv_timer_create(pop_up_timer_callback, 5000, ui_PanelCanvasPopupCameraInterval);
-    }
+/**
+ * @brief Redirect to WEIGHT page (reserved)
+ */
+static void ui_extra_redirect_to_weight_page(void)
+{
+    current_page = UI_PAGE_WEIGHT;
+    ui_extra_show_placeholder_page("WEIGHT");
 }
 
 /**
@@ -1103,28 +1020,17 @@ static void ui_extra_redirect_to_video_mode_page(void)
     current_page = UI_PAGE_VIDEO_MODE;
 
     ui_extra_clear_page();
-    
-    lv_obj_clear_flag(ui_PanelCanvasPopupVideoMode, LV_OBJ_FLAG_HIDDEN);
-    if(!lv_popup_timer){
-        lv_popup_timer = lv_timer_create(pop_up_timer_callback, 5000, ui_PanelCanvasPopupVideoMode);
-    }
-}
 
-/**
- * @brief Redirect to album page
- */
-static void ui_extra_redirect_to_album_page(void)
-{
-    current_page = UI_PAGE_ALBUM;
-
-    ui_extra_clear_page();
-    
-    _ui_screen_change(&ui_ScreenAlbum, LV_SCR_LOAD_ANIM_NONE, 0, 0, ui_ScreenAlbum_screen_init);
-
-    if(is_sd_card_mounted) {
-        lv_obj_add_flag(ui_PanelAlbumPopupSDWarning, LV_OBJ_FLAG_HIDDEN);
+    /* No zoom-hint popup anymore (photo zoom feature deleted). Keep the
+     * rest of the page chrome: the small semicircle mask with the video
+     * icon, the menu icon and the SD card indicator. The x2/x3/factor
+     * zoom labels stay hidden. */
+    lv_obj_clear_flag(ui_PanelCanvasMaskVideoMode, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_clear_flag(ui_ImageCanvasMenu, LV_OBJ_FLAG_HIDDEN);
+    if (is_sd_card_mounted) {
+        lv_obj_clear_flag(ui_ImageCanvasSDcard, LV_OBJ_FLAG_HIDDEN);
     } else {
-        lv_obj_clear_flag(ui_PanelAlbumPopupSDWarning, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_clear_flag(ui_ImageCanvasNOSDcard, LV_OBJ_FLAG_HIDDEN);
     }
 }
 
@@ -1433,7 +1339,7 @@ static void ui_extra_render_ble_page(void)
 
     char buf[512];
     int off = 0;
-    off += snprintf(buf + off, sizeof(buf) - off, "BLE Scales (%d)\n", ble_dev_count);
+    off += snprintf(buf + off, sizeof(buf) - off, "BLE Scan (%d)\n", ble_dev_count);
     for (int i = start; i < end; i++) {
         off += snprintf(buf + off, sizeof(buf) - off, "%c%s\n",
                         (i == ble_sel_index) ? '>' : ' ', ble_dev_lines[i]);
@@ -1462,7 +1368,7 @@ static void ble_scan_task(void *arg)
         int n = app_ble_scan(5000);
         if (n < 0) {
             bsp_display_lock(0);
-            lv_label_set_text(ble_page_label, "BLE Scales\nBLE start failed");
+            lv_label_set_text(ble_page_label, "BLE Scan\nBLE start failed");
             bsp_display_unlock();
             continue;
         }
@@ -1510,7 +1416,7 @@ static void ui_extra_redirect_to_ble_page(void)
 
     ble_dev_count = 0;
     ble_sel_index = 0;
-    lv_label_set_text(ble_page_label, "BLE Scales\nScanning...");
+    lv_label_set_text(ble_page_label, "BLE Scan\nScanning...");
     lv_obj_clear_flag(ble_page_label, LV_OBJ_FLAG_HIDDEN);
     if (main_bg != NULL) {
         lv_obj_clear_flag(main_bg, LV_OBJ_FLAG_HIDDEN);   // info page: gray backdrop
@@ -1526,98 +1432,8 @@ static void ui_extra_redirect_to_ble_page(void)
         xTaskNotifyGive(ble_scan_task_handle);
     } else {
         bsp_display_lock(0);
-        lv_label_set_text(ble_page_label, "BLE Scales\nNo memory for task");
+        lv_label_set_text(ble_page_label, "BLE Scan\nNo memory for task");
         bsp_display_unlock();
-    }
-}
-
-/**
- * @brief Redirect to AI detect page
- */
-static void ui_extra_redirect_to_ai_detect_page(void)
-{
-    current_page = UI_PAGE_AI_DETECT;
-
-    ui_extra_clear_page();
-
-    // Create AI mode label if it doesn't exist
-    if (ai_mode_label == NULL) {
-        ai_mode_label = lv_label_create(ui_ScreenCamera);
-        lv_obj_set_style_text_font(ai_mode_label, &lv_font_montserrat_16, 0);
-        lv_obj_set_style_text_color(ai_mode_label, lv_color_hex(0xFF0000), 0);
-        lv_obj_set_style_bg_color(ai_mode_label, lv_color_hex(0xFFFFFF), 0);
-        lv_obj_set_style_bg_opa(ai_mode_label, LV_OPA_70, 0);
-        lv_obj_set_style_radius(ai_mode_label, 5, 0);
-        lv_obj_set_style_pad_all(ai_mode_label, 5, 0);
-        // Position the label at the left bottom corner
-        lv_obj_align(ai_mode_label, LV_ALIGN_BOTTOM_LEFT, 10, -10);
-    }
-    
-    // Initially hide AI mode label when popup is shown
-    lv_obj_add_flag(ai_mode_label, LV_OBJ_FLAG_HIDDEN);
-    
-    // Update label text (it will be shown when popup disappears)
-    ui_extra_update_ai_detect_mode_label();
-    
-    // Show popup
-    lv_obj_clear_flag(ui_PanelCanvasPopupAICamera, LV_OBJ_FLAG_HIDDEN);
-    if(!lv_popup_timer){
-        lv_popup_timer = lv_timer_create(pop_up_timer_callback, 5000, ui_PanelCanvasPopupAICamera);
-    }
-}
-
-/**
- * @brief Update AI detection mode label
- */
-static void ui_extra_update_ai_detect_mode_label(void)
-{
-    if (ai_mode_label == NULL) {
-        return;
-    }
-    
-    if (current_ai_detect_mode == AI_DETECT_PEDESTRIAN) {
-        lv_label_set_text(ai_mode_label, "Mode: Pedestrian");
-    } else {
-        lv_label_set_text(ai_mode_label, "Mode: Face");
-    }
-}
-
-/**
- * @brief Change AI detection mode
- * @param mode New AI detection mode
- */
-static void ui_extra_change_ai_detect_mode(ai_detect_mode_t mode)
-{
-    if (mode >= AI_DETECT_MODE_MAX) {
-        mode = 0;
-    }
-    
-    current_ai_detect_mode = mode;
-    
-    // Update label text
-    ui_extra_update_ai_detect_mode_label();
-    
-    // Ensure label is visible if popup is not visible
-    if (ai_mode_label != NULL && lv_obj_has_flag(ui_PanelCanvasPopupAICamera, LV_OBJ_FLAG_HIDDEN)) {
-        lv_obj_clear_flag(ai_mode_label, LV_OBJ_FLAG_HIDDEN);
-    }
-    
-    // Log the mode change (mode value is only used for UI display)
-    ESP_LOGI(TAG, "Changed AI detection mode display to %s", 
-             (current_ai_detect_mode == AI_DETECT_PEDESTRIAN) ? "pedestrian" : "face");
-}
-
-/**
- * @brief Toggle focus between YES and NO in picture delete dialog
- */
-static void ui_extra_focus_on_picture_delete(void)
-{
-    if(lv_obj_has_state(ui_ButtonPanelImageScreenAlbumDeleteYES, LV_STATE_FOCUSED)) {
-        lv_obj_add_state(ui_ButtonPanelImageScreenAlbumDeleteNO, LV_STATE_FOCUSED);
-        lv_obj_clear_state(ui_ButtonPanelImageScreenAlbumDeleteYES, LV_STATE_FOCUSED);
-    } else {
-        lv_obj_clear_state(ui_ButtonPanelImageScreenAlbumDeleteNO, LV_STATE_FOCUSED);
-        lv_obj_add_state(ui_ButtonPanelImageScreenAlbumDeleteYES, LV_STATE_FOCUSED);
     }
 }
 
@@ -1639,18 +1455,17 @@ void ui_extra_goto_page(ui_page_t page)
         case UI_PAGE_MAIN:
             ui_extra_redirect_to_main_page();
             break;
-        case UI_PAGE_CAMERA:
-            ui_extra_redirect_to_camera_page();
-            break;
-        case UI_PAGE_INTERVAL_CAM:
-            ui_extra_redirect_to_interval_camera_page();
+        case UI_PAGE_ALL_IN_ONE:
+            ui_extra_redirect_to_all_in_one_page();
             break;
         case UI_PAGE_VIDEO_MODE:
             ui_extra_redirect_to_video_mode_page();
             break;
-        case UI_PAGE_ALBUM:
-            app_album_refresh();
-            ui_extra_redirect_to_album_page();
+        case UI_PAGE_TEMP:
+            ui_extra_redirect_to_temp_page();
+            break;
+        case UI_PAGE_WEIGHT:
+            ui_extra_redirect_to_weight_page();
             break;
         case UI_PAGE_USB_DISK:
             ui_extra_redirect_to_usb_disk_page();
@@ -1666,9 +1481,6 @@ void ui_extra_goto_page(ui_page_t page)
             break;
         case UI_PAGE_BLE:
             ui_extra_redirect_to_ble_page();
-            break;
-        case UI_PAGE_AI_DETECT:
-            ui_extra_redirect_to_ai_detect_page();
             break;
         default:
             ui_extra_redirect_to_main_page();
@@ -1717,83 +1529,6 @@ settings_info_t* ui_extra_get_settings(void)
 }
 
 /**
- * @brief Set magnification factor
- * @param factor Magnification factor value
- */
-void app_extra_set_magnification_factor(uint16_t factor)
-{
-    if(factor > MAX_MAGNIFICATION_FACTOR) {
-        factor = MAX_MAGNIFICATION_FACTOR;
-    } else if(factor < MIN_MAGNIFICATION_FACTOR) {
-        factor = MIN_MAGNIFICATION_FACTOR;
-    }
-
-    magnification_factor = factor;
-    
-    lv_label_set_text_fmt(ui_LabelCanvasFactor, "%dX", magnification_factor);
-
-    save_current_settings();
-}
-
-/**
- * @brief Get magnification factor
- * @return Current magnification factor value
- */
-uint16_t app_extra_get_magnification_factor(void)
-{
-    return magnification_factor;
-}   
-
-/**
- * @brief Set saved photo count
- * @param count Number of saved photos
- */
-void app_extra_set_saved_photo_count(uint16_t count)
-{
-    saved_photo_count = count;
-    app_storage_save_photo_count(saved_photo_count);
-}
-
-/**
- * @brief Get saved photo count
- * @return Current saved photo count
- */
-uint16_t app_extra_get_saved_photo_count(void)
-{
-    return saved_photo_count;
-}
-
-/**
- * @brief Set interval time
- * @param time Interval time in minutes
- */
-void app_extra_set_interval_time(uint16_t time)
-{
-    // Limit time range
-    if(time > MAX_INTERVAL_TIME) {
-        time = MIN_INTERVAL_TIME;
-    } else if(time < MIN_INTERVAL_TIME) {
-        time = MAX_INTERVAL_TIME;
-    }
-
-    interval_time = time;
-
-    lv_label_set_text_fmt(ui_LabelCanvasInvervalTime, "%dmin", interval_time);
-    lv_label_set_text_fmt(ui_LabelPanelInrervalTimePrompt, "%d", interval_time);
-
-    save_current_settings();
-}
-
-/**
- * @brief Get interval time
- * @return Current interval time in minutes
- */
-uint16_t app_extra_get_interval_time(void)
-{
-    return interval_time;
-}
-
-/**
  * @brief Set SD card mount status
  * @param mounted Whether SD card is mounted
  */
@@ -1801,7 +1536,7 @@ void ui_extra_set_sd_card_mounted(bool mounted)
 {
     is_sd_card_mounted = mounted;
     
-    if(current_page != UI_PAGE_CAMERA && current_page != UI_PAGE_INTERVAL_CAM && current_page != UI_PAGE_VIDEO_MODE && current_page != UI_PAGE_ALBUM) {
+    if(current_page != UI_PAGE_VIDEO_MODE) {
         return;
     }
 
@@ -1844,29 +1579,6 @@ bool ui_extra_get_usb_disk_mounted(void)
 }
 
 /**
- * @brief Get current AI detection mode
- * 
- * @details Returns the current AI detection mode that will be displayed
- *          in the UI. This can be either pedestrian detection (AI_DETECT_PEDESTRIAN)
- *          or face detection (AI_DETECT_FACE).
- * 
- * @return Current AI detection mode value
- */
-ai_detect_mode_t ui_extra_get_ai_detect_mode(void)
-{
-    return current_ai_detect_mode;
-}
-
-/**
- * @brief Set AI detection mode
- * @param mode New AI detection mode
- */
-void ui_extra_set_ai_detect_mode(ai_detect_mode_t mode)
-{
-    ui_extra_change_ai_detect_mode(mode);
-}
-
-/**
  * @brief Get gyroscope enabled status
  * @return True if gyroscope is enabled, false otherwise
  */
@@ -1893,35 +1605,6 @@ bool ui_extra_get_popup_window_visible(void)
     }
 
     return false;
-}
-
-/**
- * @brief Start interval timer
- */
-void ui_extra_start_interval_timer(void)
-{
-    ui_extra_clear_page();
-    lv_label_set_text_fmt(ui_LabelPanelCanvasPopupIntervalTimer, "Starting %d min", interval_time);
-    lv_obj_clear_flag(ui_PanelCanvasPopupIntervalTimerWarning, LV_OBJ_FLAG_HIDDEN);
-}
-
-/**
- * @brief Show interval timer warning popup
- */
-void ui_extra_popup_interval_timer_warning(void)
-{
-    if(!(current_page == UI_PAGE_INTERVAL_CAM)) {
-        return;
-    }
-    app_storage_get_photo_count(&saved_photo_count);
-    ui_extra_clear_page();
-    lv_label_set_text_fmt(ui_LabelPanelCanvasPopupIntervalTimerEnd, "Ended %d min", interval_time);
-    lv_label_set_text_fmt(ui_LabelPanelCanvasPopupCameraIntervalTimerWarningEnd, "%d photos saved to \n       SD Card", saved_photo_count);
-    lv_obj_clear_flag(ui_PanelCanvasPopupIntervalTimerWarningEnd, LV_OBJ_FLAG_HIDDEN);
-
-    if(!lv_additional_photo_timer){
-        lv_additional_photo_timer = lv_timer_create(pop_up_additional_photo_callback, 5000, ui_PanelCanvasPopupIntervalTimerWarningEnd);
-    }
 }
 
 /**
@@ -1966,23 +1649,6 @@ bool ui_extra_handle_usb_disk_page(void)
     return false;
 }
 
-/**
- * @brief Show picture delete warning popup
- */
-void ui_extra_popup_picture_delete_warning(void)
-{
-    lv_obj_clear_flag(ui_PanelImageScreenAlbumDelete, LV_OBJ_FLAG_HIDDEN);
-    ui_extra_focus_on_picture_delete();
-}
-
-/**
- * @brief Show picture delete success popup
- */
-void ui_extra_popup_picture_delete_success(void)
-{
-    lv_obj_add_flag(ui_PanelImageScreenAlbumDelete, LV_OBJ_FLAG_HIDDEN);
-}
-
 /*-------------------------------------------------*/
 /* Button Event Handlers                           */
 /*-------------------------------------------------*/
@@ -1993,13 +1659,8 @@ void ui_extra_popup_picture_delete_success(void)
 void ui_extra_btn_up(void)
 {
     // Check if there are any popup windows that need to be cleared
-    if(!lv_obj_has_flag(ui_PanelCanvasPopupCamera, LV_OBJ_FLAG_HIDDEN) || 
-       !lv_obj_has_flag(ui_PanelCanvasPopupCameraInterval, LV_OBJ_FLAG_HIDDEN) ||
-       !lv_obj_has_flag(ui_PanelCanvasPopupVideoMode, LV_OBJ_FLAG_HIDDEN) ||
-       !lv_obj_has_flag(ui_PanelCanvasPopupSDWarning, LV_OBJ_FLAG_HIDDEN) ||
-       !lv_obj_has_flag(ui_PanelCanvasPopupIntervalTimerWarning, LV_OBJ_FLAG_HIDDEN) ||
-       !lv_obj_has_flag(ui_PanelCanvasPopupIntervalTimerWarningEnd, LV_OBJ_FLAG_HIDDEN) ||
-       !lv_obj_has_flag(ui_PanelCanvasPopupAICamera, LV_OBJ_FLAG_HIDDEN)) {
+    if(!lv_obj_has_flag(ui_PanelCanvasPopupVideoMode, LV_OBJ_FLAG_HIDDEN) ||
+       !lv_obj_has_flag(ui_PanelCanvasPopupSDWarning, LV_OBJ_FLAG_HIDDEN)) {
         
         return;
     }
@@ -2044,41 +1705,6 @@ void ui_extra_btn_up(void)
             }
             break;
             
-        case UI_PAGE_CAMERA:
-        case UI_PAGE_VIDEO_MODE:
-            app_extra_set_magnification_factor(2);
-            break;
-            
-        case UI_PAGE_INTERVAL_CAM:
-            app_extra_set_interval_time(interval_time + INTERVAL_TIME_STEP);
-
-            if(lv_obj_has_flag(ui_PanelInrervalTimePrompt, LV_OBJ_FLAG_HIDDEN)) {
-                lv_obj_clear_flag(ui_PanelInrervalTimePrompt, LV_OBJ_FLAG_HIDDEN);
-                if(!lv_interval_timer) {
-                    lv_interval_timer = lv_timer_create(interval_timer_callback, 3000, NULL);
-                }
-            }
-
-            if (lv_interval_timer) {
-                lv_timer_reset(lv_interval_timer);
-            }
-            break;
-
-        case UI_PAGE_ALBUM:
-            if(!lv_obj_has_flag(ui_PanelImageScreenAlbumDelete, LV_OBJ_FLAG_HIDDEN)) {
-                ui_extra_focus_on_picture_delete();
-            }
-            break;
-            
-        case UI_PAGE_AI_DETECT:
-            // Switch to previous AI detection mode (cycle back to the last if at first)
-            if (current_ai_detect_mode == AI_DETECT_PEDESTRIAN) {
-                ui_extra_change_ai_detect_mode(AI_DETECT_FACE);
-            } else {
-                ui_extra_change_ai_detect_mode(AI_DETECT_PEDESTRIAN);
-            }
-            break;
-            
         default:
             break;
     }
@@ -2090,13 +1716,8 @@ void ui_extra_btn_up(void)
 void ui_extra_btn_down(void)
 {
     // Check if there are any popup windows that need to be cleared
-    if(!lv_obj_has_flag(ui_PanelCanvasPopupCamera, LV_OBJ_FLAG_HIDDEN) || 
-       !lv_obj_has_flag(ui_PanelCanvasPopupCameraInterval, LV_OBJ_FLAG_HIDDEN) ||
-       !lv_obj_has_flag(ui_PanelCanvasPopupVideoMode, LV_OBJ_FLAG_HIDDEN) ||
-       !lv_obj_has_flag(ui_PanelCanvasPopupSDWarning, LV_OBJ_FLAG_HIDDEN) ||
-       !lv_obj_has_flag(ui_PanelCanvasPopupIntervalTimerWarning, LV_OBJ_FLAG_HIDDEN) ||
-       !lv_obj_has_flag(ui_PanelCanvasPopupIntervalTimerWarningEnd, LV_OBJ_FLAG_HIDDEN) ||
-       !lv_obj_has_flag(ui_PanelCanvasPopupAICamera, LV_OBJ_FLAG_HIDDEN)) {
+    if(!lv_obj_has_flag(ui_PanelCanvasPopupVideoMode, LV_OBJ_FLAG_HIDDEN) ||
+       !lv_obj_has_flag(ui_PanelCanvasPopupSDWarning, LV_OBJ_FLAG_HIDDEN)) {
         
         return;
     }
@@ -2136,41 +1757,6 @@ void ui_extra_btn_down(void)
                 } else if(current_settings_item < 4) {
                     update_settings_focus(current_settings_item + 1);
                 }
-            }
-            break;
-            
-        case UI_PAGE_CAMERA:
-        case UI_PAGE_VIDEO_MODE:
-            app_extra_set_magnification_factor(3);
-            break;
-            
-        case UI_PAGE_INTERVAL_CAM:
-            app_extra_set_interval_time(interval_time - INTERVAL_TIME_STEP);
-            
-            if(lv_obj_has_flag(ui_PanelInrervalTimePrompt, LV_OBJ_FLAG_HIDDEN)) {
-                lv_obj_clear_flag(ui_PanelInrervalTimePrompt, LV_OBJ_FLAG_HIDDEN);
-                if(!lv_interval_timer) {
-                    lv_interval_timer = lv_timer_create(interval_timer_callback, 3000, NULL);
-                }
-            }
-
-            if(lv_interval_timer) {
-                lv_timer_reset(lv_interval_timer);
-            }
-            break;
-
-        case UI_PAGE_ALBUM:
-            if(!lv_obj_has_flag(ui_PanelImageScreenAlbumDelete, LV_OBJ_FLAG_HIDDEN)) {
-                ui_extra_focus_on_picture_delete();
-            }
-            break;
-            
-        case UI_PAGE_AI_DETECT:
-            // Switch to next AI detection mode (cycle to the first if at last)
-            if (current_ai_detect_mode == AI_DETECT_FACE) {
-                ui_extra_change_ai_detect_mode(AI_DETECT_PEDESTRIAN);
-            } else {
-                ui_extra_change_ai_detect_mode(AI_DETECT_FACE);
             }
             break;
             
@@ -2311,13 +1897,8 @@ void ui_extra_btn_menu(void)
     }
 
     // Check if there are any popup windows that need to be cleared
-    if(!lv_obj_has_flag(ui_PanelCanvasPopupCamera, LV_OBJ_FLAG_HIDDEN) || 
-       !lv_obj_has_flag(ui_PanelCanvasPopupCameraInterval, LV_OBJ_FLAG_HIDDEN) ||
-       !lv_obj_has_flag(ui_PanelCanvasPopupVideoMode, LV_OBJ_FLAG_HIDDEN) ||
-       !lv_obj_has_flag(ui_PanelCanvasPopupSDWarning, LV_OBJ_FLAG_HIDDEN) ||
-       !lv_obj_has_flag(ui_PanelCanvasPopupIntervalTimerWarning, LV_OBJ_FLAG_HIDDEN) ||
-       !lv_obj_has_flag(ui_PanelCanvasPopupIntervalTimerWarningEnd, LV_OBJ_FLAG_HIDDEN) ||
-       !lv_obj_has_flag(ui_PanelCanvasPopupAICamera, LV_OBJ_FLAG_HIDDEN)) {
+    if(!lv_obj_has_flag(ui_PanelCanvasPopupVideoMode, LV_OBJ_FLAG_HIDDEN) ||
+       !lv_obj_has_flag(ui_PanelCanvasPopupSDWarning, LV_OBJ_FLAG_HIDDEN)) {
         
         ui_extra_clear_popup_window();
         return;
@@ -2349,8 +1930,6 @@ void ui_extra_btn_menu(void)
                     app_video_stream_set_flash_light(false);
                 }
 
-                app_album_enable_coco_od(strcmp(current_settings.od, "On") == 0);
-
                 lv_obj_add_flag(ui_PanelCameraSettings, LV_OBJ_FLAG_HIDDEN);
                 lv_obj_add_flag(ui_PanelSettings, LV_OBJ_FLAG_HIDDEN);
 
@@ -2363,18 +1942,6 @@ void ui_extra_btn_menu(void)
             }
             break;
             
-        case UI_PAGE_ALBUM:
-            if(!lv_obj_has_flag(ui_PanelImageScreenAlbumDelete, LV_OBJ_FLAG_HIDDEN)) {
-                if(lv_obj_has_state(ui_ButtonPanelImageScreenAlbumDeleteYES, LV_STATE_FOCUSED)) {
-                    app_album_delete_current_image();
-                    ui_extra_popup_picture_delete_success();
-                } else {
-                    ui_extra_popup_picture_delete_success();
-                }
-            } else {
-                ui_extra_goto_page(UI_PAGE_MAIN);
-            }
-            break;
         case UI_PAGE_VIDEO_MODE:
             if(lv_obj_has_flag(ui_ImageRedDot, LV_OBJ_FLAG_HIDDEN)) {
                 ui_extra_goto_page(UI_PAGE_MAIN); 
@@ -2396,14 +1963,6 @@ void ui_extra_btn_menu(void)
             // For other pages, return to main page
             ui_extra_goto_page(UI_PAGE_MAIN);
             ui_extra_popup_camera_sd_space_warning_end();
-            if(lv_interval_timer) {
-                lv_timer_ready(lv_interval_timer);
-            }
-            
-            // Hide AI mode label when leaving AI detect page
-            if (current_page == UI_PAGE_AI_DETECT && ai_mode_label != NULL) {
-                lv_obj_add_flag(ai_mode_label, LV_OBJ_FLAG_HIDDEN);
-            }
             break;
     }
 }
@@ -2413,11 +1972,7 @@ void ui_extra_btn_menu(void)
  */
 void ui_extra_btn_encoder(void)
 {
-    if(!lv_obj_has_flag(ui_PanelCanvasPopupCamera, LV_OBJ_FLAG_HIDDEN) || 
-       !lv_obj_has_flag(ui_PanelCanvasPopupCameraInterval, LV_OBJ_FLAG_HIDDEN) ||
-       !lv_obj_has_flag(ui_PanelCanvasPopupVideoMode, LV_OBJ_FLAG_HIDDEN) ||
-       !lv_obj_has_flag(ui_PanelCanvasPopupIntervalTimerWarning, LV_OBJ_FLAG_HIDDEN) ||
-       !lv_obj_has_flag(ui_PanelCanvasPopupIntervalTimerWarningEnd, LV_OBJ_FLAG_HIDDEN)) {
+    if(!lv_obj_has_flag(ui_PanelCanvasPopupVideoMode, LV_OBJ_FLAG_HIDDEN)) {
 
         ui_extra_clear_popup_window();
         return;
@@ -2425,27 +1980,13 @@ void ui_extra_btn_encoder(void)
 
     if(!lv_obj_has_flag(ui_PanelCanvasPopupSDWarning, LV_OBJ_FLAG_HIDDEN)) {
         switch(current_page) {
-            case UI_PAGE_CAMERA:
-                ui_extra_goto_page(UI_PAGE_CAMERA);
-                break;
-            case UI_PAGE_INTERVAL_CAM:
-                ui_extra_goto_page(UI_PAGE_INTERVAL_CAM);
-                break;
             case UI_PAGE_VIDEO_MODE:
                 ui_extra_goto_page(UI_PAGE_VIDEO_MODE);
                 break;
             default:
                 break;
         }
-       
-        ui_extra_clear_popup_window();
-        return;
-    }
 
-    if(!lv_obj_has_flag(ui_PanelCanvasPopupIntervalTimerWarning, LV_OBJ_FLAG_HIDDEN) || 
-       !lv_obj_has_flag(ui_PanelCanvasPopupIntervalTimerWarningEnd, LV_OBJ_FLAG_HIDDEN)) {
-        
-        ui_extra_goto_page(UI_PAGE_INTERVAL_CAM);
         ui_extra_clear_popup_window();
         return;
     }
@@ -2466,8 +2007,6 @@ void ui_extra_btn_encoder(void)
             return;
         }
         switch(current_page) {
-            case UI_PAGE_CAMERA:
-            case UI_PAGE_INTERVAL_CAM:
             case UI_PAGE_VIDEO_MODE:
                 ui_extra_clear_page();
                 lv_obj_clear_flag(ui_PanelCanvasPopupSDWarning, LV_OBJ_FLAG_HIDDEN);
@@ -2500,44 +2039,6 @@ void ui_extra_btn_encoder(void)
                 ui_extra_render_ble_page();       // refresh status line
             } else {
                 ui_extra_redirect_to_ble_page();  // empty list: press = re-scan
-            }
-            break;
-        case UI_PAGE_INTERVAL_CAM:
-            if(lv_interval_timer) {
-                lv_timer_ready(lv_interval_timer);
-                vTaskDelay(300 / portTICK_PERIOD_MS);
-            }
-            
-            ui_extra_start_interval_timer();
-            
-            if(!lv_additional_photo_timer){
-                lv_additional_photo_timer = lv_timer_create(pop_up_additional_photo_callback, 7000, ui_PanelCanvasPopupIntervalTimerWarning);
-            }
-            break;
-        case UI_PAGE_CAMERA:
-            // Check if we can store a new image
-            if (!app_album_can_store_new_image()) {
-                // Show warning to user that storage is full or low
-                ESP_LOGE(TAG, "Cannot store more images");
-                ui_extra_popup_camera_sd_space_warning();
-                return;
-            } else {
-                ui_extra_popup_camera_sd_space_warning_end();
-            }
-
-            app_video_stream_take_photo();
-            break;
-        case UI_PAGE_ALBUM:
-            if(lv_obj_has_flag(ui_PanelImageScreenAlbumDelete, LV_OBJ_FLAG_HIDDEN)) {
-                ui_extra_popup_picture_delete_warning();
-                ui_extra_focus_on_picture_delete();
-            } else {
-                if(lv_obj_has_state(ui_ButtonPanelImageScreenAlbumDeleteYES, LV_STATE_FOCUSED)) {
-                    app_album_delete_current_image();
-                    ui_extra_popup_picture_delete_success();
-                } else {
-                    ui_extra_popup_picture_delete_success();
-                }
             }
             break;
         case UI_PAGE_VIDEO_MODE:
@@ -2601,14 +2102,8 @@ void ui_extra_init(void)
     // reset flag
     is_camera_settings_panel_active = false;
 
-    // Initialize AI detection mode
-    current_ai_detect_mode = AI_DETECT_PEDESTRIAN;
-    ai_mode_label = NULL;
-
     // load settings
     settings_info_t settings;
-    uint16_t loaded_interval_time;
-    uint16_t loaded_magnification;
     uint32_t loaded_contrast;
     uint32_t loaded_saturation;
     uint32_t loaded_brightness;
@@ -2620,17 +2115,13 @@ void ui_extra_init(void)
     settings.resolution = resolution_options[1];  // Set to "1080P"
     settings.flash = flash_options[1];     // Set to "On"
 
-    loaded_interval_time = DEFAULT_INTERVAL_TIME;
-    loaded_magnification = DEFAULT_MAGNIFICATION_FACTOR;
-
     loaded_contrast = DEFAULT_CONTRAST_PERCENT;
     loaded_saturation = DEFAULT_SATURATION_PERCENT;
     loaded_brightness = DEFAULT_BRIGHTNESS_PERCENT;
     loaded_hue = DEFAULT_HUE_PERCENT;
     
     // Load settings from NVS
-    esp_err_t err = app_storage_load_settings(&settings, &loaded_interval_time, &loaded_magnification);
-    ESP_LOGD(TAG, "loaded_interval_time: %d, loaded_magnification: %d", loaded_interval_time, loaded_magnification);
+    esp_err_t err = app_storage_load_settings(&settings);
     if (err == ESP_OK) {
         // Apply loaded settings
         // Update gyroscope settings
@@ -2677,20 +2168,10 @@ void ui_extra_init(void)
             app_video_stream_set_flash_light(false);
         }
 
-        app_album_enable_coco_od(strcmp(current_settings.od, "On") == 0);
-
         app_video_stream_set_photo_resolution_by_string(current_settings.resolution);
-        
-        // Update interval time and magnification
-        interval_time = loaded_interval_time;
-        magnification_factor = loaded_magnification;
-        
+
         is_video_recording = false;
         video_recording_seconds = 0;
-
-        // Update the display
-        lv_label_set_text_fmt(ui_LabelCanvasFactor, "%dX", magnification_factor);
-        lv_label_set_text_fmt(ui_LabelCanvasInvervalTime, "%dmin", interval_time);
 
         // Update display
         init_settings_display();
@@ -2710,20 +2191,12 @@ void ui_extra_init(void)
             app_video_stream_set_flash_light(false);
         }
 
-        app_album_enable_coco_od(strcmp(current_settings.od, "On") == 0);
-
         app_video_stream_set_photo_resolution_by_string(current_settings.resolution);
-        
-        // Use default interval time and magnification
-        interval_time = loaded_interval_time;
-        magnification_factor = loaded_magnification;
+
         
         is_video_recording = false;
         video_recording_seconds = 0;
 
-        // Update the display
-        lv_label_set_text_fmt(ui_LabelCanvasFactor, "%dX", magnification_factor);
-        lv_label_set_text_fmt(ui_LabelCanvasInvervalTime, "%dmin", interval_time);
 
         // Update display
         init_settings_display();

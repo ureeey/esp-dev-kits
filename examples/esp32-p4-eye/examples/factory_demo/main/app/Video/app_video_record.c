@@ -2,7 +2,8 @@
  * @file app_video_record.c
  * @brief Video recording functionality implementation
  */
-#include <sys/stat.h> 
+#include <sys/stat.h>
+#include "ff.h"
 #include <dirent.h>
 #include <stdio.h>
 #include <string.h>
@@ -25,7 +26,6 @@
 #include "app_video.h"
 #include "app_storage.h"
 #include "app_video_stream.h"
-#include "app_album.h"
 #include "app_video_utils.h"
 #include "app_video_record.h"
 
@@ -49,6 +49,9 @@
 #define MAX_AUDIO_OFFSET           500          // Maximum allowed audio offset in ms
 #define MIN_AUDIO_OFFSET           -500         // Minimum allowed audio offset in ms
 #define AUDIO_QUALITY_CHECK_INTERVAL 50         // Check audio quality every N frames
+
+#define JPEG_COMPRESSION_RATIO 5   // worst-case JPEG compression estimate
+#define PHOTO_HEIGHT_1088P    1088 // 16-byte aligned encoder height
 
 static const char *TAG = "app_video_record";
 
@@ -107,12 +110,8 @@ static photo_resolution_t current_resolution = PHOTO_RESOLUTION_1080P;
 static const uint32_t photo_resolution_width[PHOTO_RESOLUTION_MAX] = {640, 1280, 1920};
 static const uint32_t photo_resolution_height[PHOTO_RESOLUTION_MAX] = {480, 720, 1080};
 
-static uint8_t *scaled_camera_buf = NULL;
-static uint32_t scaled_camera_buf_size = 0;
-static uint8_t *photo_buf = NULL;               // Will point to shared buffer from video_stream
-static uint32_t photo_buf_size = 0;             // Size of shared buffer
 static uint8_t *jpg_buf = NULL;
-static uint32_t rx_buffer_size = 0;
+static size_t rx_buffer_size = 0;
 static uint32_t jpg_size = 0;
 
 /* Forward declarations */
@@ -185,77 +184,11 @@ esp_err_t take_and_save_video(uint8_t *camera_buf, uint32_t width, uint32_t heig
     
     recorder_ctx.last_frame_time = current_time;
 
-    uint32_t photo_width = photo_resolution_width[current_resolution];
-    uint32_t photo_height = photo_resolution_height[current_resolution];
-
-    // Adjust resolution to match camera capabilities
-    if (photo_width > width) {
-        ESP_LOGW(TAG, "Requested width %ld exceeds camera capability %ld, adjusting", photo_width, width);
-        photo_width = width;
-    }
-    if (photo_height > height) {
-        ESP_LOGW(TAG, "Requested height %ld exceeds camera capability %ld, adjusting", photo_height, height);
-        photo_height = height;
-    }
-
-    uint16_t magnification_factor = app_extra_get_magnification_factor();
-    uint8_t *pre_handle_buf = camera_buf;
-
-    // Apply magnification if needed
-    if(magnification_factor > 1) {
-        ret = app_image_process_magnify(
-            camera_buf, width, height,
-            magnification_factor,
-            scaled_camera_buf, 
-            ALIGN_UP(width * height * 2, data_cache_line_size)
-        );
-        
-        if (ret != ESP_OK) {
-            ESP_LOGE(TAG, "Failed to magnify image: 0x%x", ret);
-            goto cleanup;
-        }
-
-        pre_handle_buf = scaled_camera_buf;
-    } else {
-        pre_handle_buf = camera_buf;
-    }
-
-    // Process image based on resolution
-    if(current_resolution != PHOTO_RESOLUTION_1080P) {
-        // Use pre-allocated photo buffer instead of dynamic allocation
-        if (photo_buf == NULL) {
-            ESP_LOGE(TAG, "Photo buffer not initialized");
-            ret = ESP_FAIL;
-            goto cleanup;
-        }
-
-        // Check if resolution exceeds shared buffer capacity (720P max)
-        if (photo_width > 1280 || photo_height > 720) {
-            ESP_LOGW(TAG, "Resolution %ldx%ld exceeds shared buffer capacity (1280x720), adjusting", 
-                     photo_width, photo_height);
-            photo_width = (photo_width > 1280) ? 1280 : photo_width;
-            photo_height = (photo_height > 720) ? 720 : photo_height;
-        }
-
-        ret = app_image_process_scale_crop(
-            pre_handle_buf, width, height,
-            CROP_PHOTO_WIDTH, CROP_PHOTO_HEIGHT,
-            photo_buf, photo_width, photo_height,
-            ALIGN_UP(photo_width * photo_height * 2, data_cache_line_size),
-            PPA_SRM_ROTATION_ANGLE_0
-        );
-        if (ret != ESP_OK) {
-            ESP_LOGE(TAG, "Failed to scale image: 0x%x", ret);
-            goto cleanup;
-        }
-        pic_buf = photo_buf;
-    } else {
-        if(magnification_factor > 1) {
-            pic_buf = scaled_camera_buf;
-        } else {
-            pic_buf = camera_buf;
-        }
-    }
+    /* Phase 1: record at the camera's full 1080p directly (H264 rework
+     * in Phase 3 replaces this path entirely). */
+    uint32_t photo_width = width;
+    uint32_t photo_height = height;
+    pic_buf = camera_buf;
 
     ret = app_image_encode_jpeg(
         pic_buf,
@@ -460,16 +393,19 @@ esp_err_t app_video_record_init(void)
         return ret;
     }
 
-    app_video_stream_get_scaled_camera_buf(&scaled_camera_buf, &scaled_camera_buf_size);
-    app_video_stream_get_jpg_buf(&jpg_buf, &rx_buffer_size);
-
-    // Get shared photo buffer from video stream module (1280x720)
-    app_video_stream_get_shared_photo_buf(&photo_buf, &photo_buf_size);
-    if (photo_buf == NULL) {
-        ESP_LOGE(TAG, "Failed to get shared photo buffer from video stream");
-        return ESP_ERR_NO_MEM;
+    /* Local JPEG output buffer (Phase 3 replaces JPEG with H264 entirely) */
+    jpeg_encode_memory_alloc_cfg_t rx_mem_cfg = {
+        .buffer_direction = JPEG_DEC_ALLOC_OUTPUT_BUFFER,
+    };
+    jpg_buf = (uint8_t *)jpeg_alloc_encoder_mem(
+        PHOTO_WIDTH_1080P * PHOTO_HEIGHT_1088P * 2 / JPEG_COMPRESSION_RATIO,
+        &rx_mem_cfg,
+        &rx_buffer_size
+    );
+    if (jpg_buf == NULL) {
+        ESP_LOGE(TAG, "Failed to allocate JPEG buffer");
+        return ESP_FAIL;
     }
-    ESP_LOGI(TAG, "Using shared photo buffer: %lu bytes", photo_buf_size);
 
     // Initialize PDM codec
     ret = bsp_extra_pdm_codec_init();
@@ -517,9 +453,11 @@ esp_err_t app_video_record_deinit(void)
         recorder_ctx.encoder = NULL;
     }
 
-    // Reset photo buffer pointer (managed by video_stream module)
-    photo_buf = NULL;
-    photo_buf_size = 0;
+    // Free the local JPEG buffer
+    if (jpg_buf != NULL) {
+        free(jpg_buf);
+        jpg_buf = NULL;
+    }
 
     // Unregister PCM encoder
     esp_audio_enc_unregister(ESP_AUDIO_TYPE_PCM);
@@ -925,4 +863,66 @@ static void audio_capture_encode_task(void *pvParameters)
     
     ESP_LOGI(TAG, "Audio capture and encode task ended");
     vTaskDelete(NULL);
+}
+/**
+ * @brief Check whether a new MP4 video can be stored
+ *
+ * Checks both the remaining space percentage and the maximum video file
+ * count limit.
+ *
+ * @param estimated_size_mb Estimated video size in MB, uses default estimate if 0
+ * @return true if enough space is available, false otherwise
+ */
+bool app_video_stream_can_store_new_mp4(float estimated_size_mb)
+{
+    const float DEFAULT_VIDEO_SIZE_PER_MIN = 15.0f;
+    const float DEFAULT_VIDEO_LENGTH = 5.0f;
+    const float MP4_LOW_SPACE_PERCENT = 15.0f;
+    const int MAX_MP4_FILES = 500;
+
+    char dir_path[64];
+    snprintf(dir_path, sizeof(dir_path), "%s/esp32_p4_mp4_save", BSP_SD_MOUNT_POINT);
+
+    DIR *dir = opendir(dir_path);
+    if (dir != NULL) {
+        int file_count = 0;
+        struct dirent *entry;
+        while ((entry = readdir(dir)) != NULL) {
+            if (entry->d_type == DT_REG && strstr(entry->d_name, ".mp4") != NULL) {
+                file_count++;
+            }
+        }
+        closedir(dir);
+
+        if (file_count >= MAX_MP4_FILES) {
+            ESP_LOGW(TAG, "Cannot store more videos: reached maximum file count (%d/%d)",
+                     file_count, MAX_MP4_FILES);
+            return false;
+        }
+    }
+
+    FATFS *fs;
+    DWORD free_clusters;
+    if (f_getfree(BSP_SD_MOUNT_POINT, &free_clusters, &fs) != FR_OK) {
+        ESP_LOGW(TAG, "f_getfree failed, assuming no space");
+        return false;
+    }
+    uint64_t free_bytes = (uint64_t)free_clusters * fs->csize * fs->ssize;
+    uint64_t total_bytes = (uint64_t)(fs->n_fatent - 2) * fs->csize * fs->ssize;
+    if (total_bytes == 0) {
+        return false;
+    }
+    float free_mb = (float)free_bytes / (1024.0f * 1024.0f);
+    float total_mb = (float)total_bytes / (1024.0f * 1024.0f);
+    float free_percent = free_mb / total_mb * 100.0f;
+    float estimate = (estimated_size_mb > 0.0f)
+                     ? estimated_size_mb
+                     : DEFAULT_VIDEO_SIZE_PER_MIN * DEFAULT_VIDEO_LENGTH;
+
+    if (free_percent < MP4_LOW_SPACE_PERCENT || free_mb < estimate) {
+        ESP_LOGW(TAG, "Cannot store more videos: %.1f%% free (%.1f MB), need %.1f MB",
+                 free_percent, free_mb, estimate);
+        return false;
+    }
+    return true;
 }

@@ -14,29 +14,19 @@ extern "C" {
 #define DEFAULT_HUE_PERCENT 2
 
 /**
- * @brief AI detection mode enumeration
- */
-typedef enum {
-    AI_DETECT_PEDESTRIAN = 0,  // Pedestrian detection
-    AI_DETECT_FACE,            // Face detection
-    AI_DETECT_MODE_MAX         // Maximum number of modes
-} ai_detect_mode_t;
-
-/**
  * @brief UI page enumeration
  */
 typedef enum {
     UI_PAGE_MAIN,           // Main page
-    UI_PAGE_CAMERA,         // Camera page
-    UI_PAGE_INTERVAL_CAM,   // Interval camera page
+    UI_PAGE_ALL_IN_ONE,     // All-in-one recording page (reserved)
     UI_PAGE_VIDEO_MODE,     // Video mode page
-    UI_PAGE_ALBUM,          // Album page
+    UI_PAGE_TEMP,           // Temperature page (reserved)
+    UI_PAGE_WEIGHT,         // Weight page (reserved)
     UI_PAGE_USB_DISK,       // USB disk page
     UI_PAGE_SETTINGS,       // Settings page
     UI_PAGE_VERSION,        // Version info page
     UI_PAGE_WIFI,           // WiFi scan page
     UI_PAGE_BLE,            // BLE central page (scales)
-    UI_PAGE_AI_DETECT,      // AI detect page
     UI_PAGE_MAX             // Page count
 } ui_page_t;
 
@@ -124,30 +114,6 @@ void ui_extra_clear_page(void);
  */
 settings_info_t* ui_extra_get_settings(void);
 
-/**
- * @brief Set magnification factor
- * @param factor Magnification factor value
- */
-void app_extra_set_magnification_factor(uint16_t factor);
-
-/**
- * @brief Get magnification factor
- * @return Current magnification factor value
- */
-uint16_t app_extra_get_magnification_factor(void);
-
-/**
- * @brief Set interval time
- * @param time Interval time in minutes
- */
-void app_extra_set_interval_time(uint16_t time);
-
-/**
- * @brief Get interval time
- * @return Current interval time in minutes
- */
-uint16_t app_extra_get_interval_time(void);
-
 /* Storage management */
 /**
  * @brief Set SD card mount status
@@ -160,18 +126,6 @@ void ui_extra_set_sd_card_mounted(bool mounted);
  * @return Whether SD card is mounted
  */
 bool ui_extra_get_sd_card_mounted(void);
-
-/**
- * @brief Set saved photo count
- * @param count Number of saved photos
- */
-void app_extra_set_saved_photo_count(uint16_t count);
-
-/**
- * @brief Get saved photo count
- * @return Current saved photo count
- */
-uint16_t app_extra_get_saved_photo_count(void);
 
 /**
  * @brief Set USB disk mount status
@@ -193,30 +147,10 @@ bool ui_extra_get_usb_disk_mounted(void);
 bool ui_extra_get_popup_window_visible(void);
 
 /**
- * @brief Start interval timer
- */
-void ui_extra_start_interval_timer(void);
-
-/**
- * @brief Show interval timer warning popup
- */
-void ui_extra_popup_interval_timer_warning(void);
-
-/**
  * @brief Handle USB disk page
  * @return Whether USB disk page is handled
  */
 bool ui_extra_handle_usb_disk_page(void);
-
-/**
- * @brief Show picture delete warning popup
- */
-void ui_extra_popup_picture_delete_warning(void);
-
-/**
- * @brief Show picture delete success popup
- */
-void ui_extra_popup_picture_delete_success(void);
 
 /**
  * @brief Hide camera SD space warning popup
@@ -227,18 +161,6 @@ void ui_extra_popup_camera_sd_space_warning_end(void);
  * @brief Show camera SD space warning popup
  */
 void ui_extra_popup_camera_sd_space_warning(void);
-
-/**
- * @brief Get current AI detection mode (for UI display only)
- * @return Current AI detection mode
- */
-ai_detect_mode_t ui_extra_get_ai_detect_mode(void);
-
-/**
- * @brief Set AI detection mode (for UI display only)
- * @param mode New AI detection mode
- */
-void ui_extra_set_ai_detect_mode(ai_detect_mode_t mode);
 
 /**
  * @brief Get gyroscope enabled status

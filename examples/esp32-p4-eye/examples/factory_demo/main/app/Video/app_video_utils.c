@@ -17,8 +17,6 @@ static ppa_client_handle_t ppa_srm_handle = NULL;
 static jpeg_encoder_handle_t jpeg_handle;
 
 static int scale_level_res[SCALE_LEVELS] = {960, 480, 240, 120};
-static const uint32_t adj_resolution_width[SCALE_LEVELS] = {1920, 960, 480, 240};
-static const uint32_t adj_resolution_height[SCALE_LEVELS] = {1080, 540, 270, 135};
 
 esp_err_t app_video_utils_init(void)
 {
@@ -108,43 +106,11 @@ esp_err_t app_image_process_scale_crop(
 }
 
 /**
- * @brief Perform image magnification processing
- * 
- * @param in_buf Input image buffer
- * @param in_width Input image width
- * @param in_height Input image height
- * @param magnification_factor Magnification factor
- * @param out_buf Output image buffer
- * @param out_buf_size Output buffer size
- * @return esp_err_t ESP_OK on success, error code otherwise
- */
-esp_err_t app_image_process_magnify(
-    uint8_t *in_buf, uint32_t in_width, uint32_t in_height,
-    uint16_t magnification_factor,
-    uint8_t *out_buf, size_t out_buf_size)
-{
-    if (magnification_factor < 1 || magnification_factor > SCALE_LEVELS) {
-        return ESP_ERR_INVALID_ARG;
-    }
-
-    uint32_t crop_width = adj_resolution_width[magnification_factor - 1];
-    uint32_t crop_height = adj_resolution_height[magnification_factor - 1];
-
-    return app_image_process_scale_crop(
-        in_buf, in_width, in_height,
-        crop_width, crop_height,
-        out_buf, in_width, in_height, out_buf_size,
-        PPA_SRM_ROTATION_ANGLE_0
-    );
-}
-
-/**
  * @brief Process video frame for display
  * 
  * @param in_buf Input image buffer
  * @param in_width Input image width
  * @param in_height Input image height
- * @param scale_level Scale level
  * @param rotation_angle Rotation angle for compensation
  * @param out_buf Output image buffer
  * @param out_buf_size Output buffer size
@@ -152,19 +118,13 @@ esp_err_t app_image_process_magnify(
  */
 esp_err_t app_image_process_video_frame(
     uint8_t *in_buf, uint32_t in_width, uint32_t in_height,
-    int scale_level, ppa_srm_rotation_angle_t rotation_angle,
+    ppa_srm_rotation_angle_t rotation_angle,
     uint8_t *out_buf, size_t out_buf_size)
 {
-    if (scale_level < 1 || scale_level > SCALE_LEVELS) {
-        return ESP_ERR_INVALID_ARG;
-    }
-
-    int res_width = scale_level_res[scale_level - 1];
-    int res_height = scale_level_res[scale_level - 1];
-
+    /* Fixed preview crop: 960x960 center region scaled to the 240x240 LCD */
     return app_image_process_scale_crop(
         in_buf, in_width, in_height,
-        res_width, res_height,
+        scale_level_res[0], scale_level_res[0],
         out_buf, BSP_LCD_H_RES, BSP_LCD_V_RES, out_buf_size,
         rotation_angle
     );

@@ -57,7 +57,7 @@ void ui_ScreenCamera_screen_init(void)
     lv_obj_add_flag(ui_PanelCanvasMaskLarge, LV_OBJ_FLAG_HIDDEN);     /// Flags
     lv_obj_clear_flag(ui_PanelCanvasMaskLarge, LV_OBJ_FLAG_SCROLLABLE);      /// Flags
     lv_obj_set_style_radius(ui_PanelCanvasMaskLarge, 360, LV_PART_MAIN | LV_STATE_DEFAULT);
-    lv_obj_set_style_bg_color(ui_PanelCanvasMaskLarge, lv_color_hex(0xD6D5D5), LV_PART_MAIN | LV_STATE_DEFAULT);
+    lv_obj_set_style_bg_color(ui_PanelCanvasMaskLarge, lv_color_hex(0x6495ED), LV_PART_MAIN | LV_STATE_DEFAULT);
     lv_obj_set_style_bg_opa(ui_PanelCanvasMaskLarge, 50, LV_PART_MAIN | LV_STATE_DEFAULT);
     lv_obj_set_style_border_color(ui_PanelCanvasMaskLarge, lv_color_hex(0x000000), LV_PART_MAIN | LV_STATE_DEFAULT);
     lv_obj_set_style_border_opa(ui_PanelCanvasMaskLarge, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
@@ -442,9 +442,9 @@ void ui_ScreenCamera_screen_init(void)
     lv_obj_add_flag(ui_PanelCanvasMaskVideoMode, LV_OBJ_FLAG_HIDDEN);     /// Flags
     lv_obj_clear_flag(ui_PanelCanvasMaskVideoMode, LV_OBJ_FLAG_SCROLLABLE);      /// Flags
     lv_obj_set_style_radius(ui_PanelCanvasMaskVideoMode, 360, LV_PART_MAIN | LV_STATE_DEFAULT);
-    lv_obj_set_style_bg_color(ui_PanelCanvasMaskVideoMode, lv_color_hex(0xC9C9C9), LV_PART_MAIN | LV_STATE_DEFAULT);
+    lv_obj_set_style_bg_color(ui_PanelCanvasMaskVideoMode, lv_color_hex(0x6495ED), LV_PART_MAIN | LV_STATE_DEFAULT);
     lv_obj_set_style_bg_opa(ui_PanelCanvasMaskVideoMode, 50, LV_PART_MAIN | LV_STATE_DEFAULT);
-    lv_obj_set_style_border_color(ui_PanelCanvasMaskVideoMode, lv_color_hex(0xC9C9C9), LV_PART_MAIN | LV_STATE_DEFAULT);
+    lv_obj_set_style_border_color(ui_PanelCanvasMaskVideoMode, lv_color_hex(0x6495ED), LV_PART_MAIN | LV_STATE_DEFAULT);
     lv_obj_set_style_border_opa(ui_PanelCanvasMaskVideoMode, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
 
     ui_ImagePanelCanvasMaskVideoMode = lv_img_create(ui_PanelCanvasMaskVideoMode);

@@ -73,7 +73,9 @@ static int cmd_free(int argc, char **argv)
 /*--------------- command: tasks ---------------*/
 static int cmd_tasks(int argc, char **argv)
 {
-    char buf[2048];
+    /* Static buffer: the REPL task stack is only 4KB and vTaskList output
+     * plus the printf call chain overflows it (stack protection fault). */
+    static char buf[2048];
     vTaskList(buf);
     printf("%s", buf);
     return 0;
@@ -258,6 +260,9 @@ esp_err_t app_console_init(void)
     esp_console_repl_config_t repl_config = ESP_CONSOLE_REPL_CONFIG_DEFAULT();
     repl_config.prompt = "esp32p4>";
     repl_config.max_cmdline_length = 256;
+    /* Room for deep command call chains (wifi/ble scans have multi-KB
+     * stack frames). Internal RAM is plentiful after the feature strip. */
+    repl_config.task_stack_size = 8192;
 
     esp_console_repl_t *repl = NULL;
 #if CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG

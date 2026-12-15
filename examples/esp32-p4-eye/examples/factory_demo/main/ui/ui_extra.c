@@ -17,6 +17,7 @@
 #include "freertos/task.h"
 #include <stdio.h>
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "lvgl.h"
 
 #include "freertos/FreeRTOS.h"
@@ -28,6 +29,7 @@
 
 #include "app_storage.h"
 #include "app_video_stream.h"
+#include "app_video_record.h"
 #include "app_isp.h"
 #include "app_wifi.h"
 #include "app_ble.h"
@@ -91,9 +93,126 @@ static StaticTask_t ble_scan_tcb;
 
 static lv_obj_t *placeholder_label = NULL;    // ALL-IN-ONE / TEMP / WEIGHT
 
-/* Current recording codec shown on the video page (Phase 3 -> "H264") */
-#define VIDEO_RECORD_CODEC_STR "H264"
-static lv_obj_t *video_codec_label = NULL;
+/* Main page uptime clock (HH:MM:SS since boot, top center).
+ * One fixed-width cell per character: montserrat is proportional ("1" is
+ * narrower than "7"), so a plain label wiggles as digits change. With one
+ * label per char, every character position stays pinned. */
+#define CLOCK_CELLS       8
+static lv_obj_t *clock_cont = NULL;
+static lv_obj_t *clock_cells[CLOCK_CELLS];
+
+/* Video page info text: "1080P 21fps H264", same fixed-cell treatment.
+ * 16 cells = the max text length ("1080P 21fps H264"; fps is capped at 30
+ * so 2 digits). 20 cells x ~13px + padding exceeded the 240px screen. */
+#define VIDEO_INFO_CELLS  16
+static lv_obj_t *video_info_cont = NULL;
+static lv_obj_t *video_info_cells[VIDEO_INFO_CELLS];
+
+/**
+ * @brief Build a text chip made of one fixed-width label per character
+ *
+ * @param parent   Parent object
+ * @param font     Font for the characters
+ * @param charset  All characters the text can contain (cell width = the
+ *                 widest of them, so every cell has the same width)
+ * @param pad      Chip inner padding on each side
+ * @param cells    Out: the per-character labels
+ * @param max_cells Number of cells
+ * @return The container object (styled as a translucent chip)
+ */
+static lv_obj_t *ui_extra_create_fixed_text(lv_obj_t *parent, const lv_font_t *font,
+                                            const char *charset, lv_coord_t pad,
+                                            lv_obj_t **cells, int max_cells)
+{
+    uint32_t cell_w = 0;
+    for (const char *c = charset; *c; c++) {
+        char s[2] = { *c, 0 };
+        uint32_t w = lv_txt_get_width(s, 1, font, 0, LV_TEXT_FLAG_NONE);
+        if (w > cell_w) {
+            cell_w = w;
+        }
+    }
+    cell_w += 1;
+    lv_coord_t line_h = lv_font_get_line_height(font);
+
+    lv_obj_t *cont = lv_obj_create(parent);
+    /* lv_obj_create defaults to LV_DPI_DEF x LV_DPI_DEF (130x130): size it
+     * explicitly to the content, otherwise the chip is a huge box and the
+     * row gets clipped at 130px width. */
+    lv_obj_clear_flag(cont, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_width(cont, (lv_coord_t)max_cells * (lv_coord_t)cell_w + 2 * pad);
+    lv_obj_set_height(cont, line_h + 2 * pad);
+    lv_obj_set_style_bg_color(cont, lv_color_hex(0xFFFFFF), 0);
+    lv_obj_set_style_bg_opa(cont, LV_OPA_60, 0);
+    lv_obj_set_style_border_width(cont, 0, 0);
+    lv_obj_set_style_radius(cont, 6, 0);
+    lv_obj_set_style_pad_all(cont, pad, 0);
+    lv_obj_set_style_pad_column(cont, 0, 0);
+    lv_obj_set_style_pad_row(cont, 0, 0);
+    lv_obj_set_flex_flow(cont, LV_FLEX_FLOW_ROW);
+
+    for (int i = 0; i < max_cells; i++) {
+        cells[i] = lv_label_create(cont);
+        lv_obj_set_width(cells[i], cell_w);
+        lv_obj_set_style_text_align(cells[i], LV_TEXT_ALIGN_CENTER, 0);
+        lv_obj_set_style_text_font(cells[i], font, 0);
+        lv_obj_set_style_text_color(cells[i], lv_color_hex(0x000000), 0);
+        lv_label_set_long_mode(cells[i], LV_LABEL_LONG_CLIP);
+        lv_label_set_text(cells[i], "");
+    }
+    return cont;
+}
+
+/**
+ * @brief Write text into fixed cells (one char per cell, remainder blank)
+ */
+static void ui_extra_set_fixed_text(lv_obj_t **cells, int max_cells, const char *txt)
+{
+    int i = 0;
+    for (; i < max_cells && txt[i] != '\0'; i++) {
+        lv_label_set_text_fmt(cells[i], "%c", txt[i]);
+    }
+    for (; i < max_cells; i++) {
+        lv_label_set_text(cells[i], "");
+    }
+}
+
+/**
+ * @brief Update the video page info text with the actual fps
+ *        (0fps when not recording)
+ */
+static void ui_extra_update_video_info_label(void)
+{
+    if (video_info_cont == NULL) {
+        return;
+    }
+    uint32_t fps = app_video_record_is_recording() ? app_video_record_get_actual_fps() : 0;
+    char buf[32];
+    /* %2lu right-aligns the fps in a fixed 2-char field: "0" occupies two
+     * cells (" 0fps" -> "22fps"), so the H264 text never shifts when
+     * recording starts. Exactly 16 cells. */
+    snprintf(buf, sizeof(buf), "1080P %2lufps H264", (unsigned long)fps);
+    ui_extra_set_fixed_text(video_info_cells, VIDEO_INFO_CELLS, buf);
+}
+
+/**
+ * @brief 1 Hz UI timer: refreshes the main page uptime clock on every
+ *        second change and the video page actual-fps text
+ */
+static void ui_extra_clock_timer_cb(lv_timer_t *timer)
+{
+    if (clock_cont != NULL) {
+        uint64_t up_s = esp_timer_get_time() / 1000000ULL;
+        char buf[64];
+        snprintf(buf, sizeof(buf), "%02llu:%02llu:%02llu",
+                 (unsigned long long)(up_s / 3600),
+                 (unsigned long long)((up_s / 60) % 60),
+                 (unsigned long long)(up_s % 60));
+        ui_extra_set_fixed_text(clock_cells, CLOCK_CELLS, buf);
+    }
+
+    ui_extra_update_video_info_label();
+}
 
 static const char *wifi_level_str(int rssi)
 {
@@ -905,9 +1024,14 @@ void ui_extra_clear_page(void)
         lv_obj_add_flag(placeholder_label, LV_OBJ_FLAG_HIDDEN);
     }
 
-    // Hide video codec label if it exists
-    if (video_codec_label != NULL) {
-        lv_obj_add_flag(video_codec_label, LV_OBJ_FLAG_HIDDEN);
+    // Hide video info text if it exists
+    if (video_info_cont != NULL) {
+        lv_obj_add_flag(video_info_cont, LV_OBJ_FLAG_HIDDEN);
+    }
+
+    // Hide main page uptime clock if it exists
+    if (clock_cont != NULL) {
+        lv_obj_add_flag(clock_cont, LV_OBJ_FLAG_HIDDEN);
     }
 
     // Hide version page label if it exists
@@ -959,6 +1083,9 @@ static void ui_extra_redirect_to_main_page(void)
     lv_obj_clear_flag(ui_PanelCanvasMaskLarge, LV_OBJ_FLAG_HIDDEN);
     if (main_bg != NULL) {
         lv_obj_clear_flag(main_bg, LV_OBJ_FLAG_HIDDEN);
+    }
+    if (clock_cont != NULL) {
+        lv_obj_clear_flag(clock_cont, LV_OBJ_FLAG_HIDDEN);
     }
 
     _ui_screen_change(&ui_ScreenCamera, LV_SCR_LOAD_ANIM_NONE, 0, 0, ui_ScreenCamera_screen_init);
@@ -1042,21 +1169,16 @@ static void ui_extra_redirect_to_video_mode_page(void)
         lv_obj_clear_flag(ui_ImageCanvasNOSDcard, LV_OBJ_FLAG_HIDDEN);
     }
 
-    /* Codec indicator (MJPEG -> H264 in Phase 3) */
-    if (video_codec_label == NULL) {
-        video_codec_label = lv_label_create(ui_ScreenCamera);
-        lv_obj_set_style_text_font(video_codec_label, &lv_font_montserrat_16, 0);
-        lv_obj_set_style_text_color(video_codec_label, lv_color_hex(0x000000), 0);
-        lv_obj_set_style_bg_color(video_codec_label, lv_color_hex(0xFFFFFF), 0);
-        lv_obj_set_style_bg_opa(video_codec_label, LV_OPA_60, 0);
-        lv_obj_set_style_pad_all(video_codec_label, 4, 0);
-        lv_obj_set_style_radius(video_codec_label, 4, 0);
-        lv_obj_align(video_codec_label, LV_ALIGN_BOTTOM_MID, 0, -6);
+    /* Video info text: actual resolution / fps / codec */
+    if (video_info_cont == NULL) {
+        video_info_cont = ui_extra_create_fixed_text(ui_ScreenCamera, &lv_font_montserrat_16,
+                                                     "0123456789 fpsH264P", 4,
+                                                     video_info_cells, VIDEO_INFO_CELLS);
+        lv_obj_set_style_radius(video_info_cont, 4, 0);
+        lv_obj_align(video_info_cont, LV_ALIGN_BOTTOM_MID, 0, -6);
     }
-    char codec_buf[32];
-    snprintf(codec_buf, sizeof(codec_buf), "Codec: %s", VIDEO_RECORD_CODEC_STR);
-    lv_label_set_text(video_codec_label, codec_buf);
-    lv_obj_clear_flag(video_codec_label, LV_OBJ_FLAG_HIDDEN);
+    ui_extra_update_video_info_label();
+    lv_obj_clear_flag(video_info_cont, LV_OBJ_FLAG_HIDDEN);
 }
 
 /**
@@ -2241,6 +2363,18 @@ void ui_extra_init(void)
         hue_percent = loaded_hue;
     }
     init_camera_settings_display();
+
+    /* Main page uptime clock chip (top center, hidden until the main page).
+     * One fixed-width cell per character so digit changes never shift the
+     * layout (montserrat is proportional: "1" is narrower than "7"). */
+    clock_cont = ui_extra_create_fixed_text(ui_ScreenCamera, &lv_font_montserrat_20,
+                                            "0123456789:", 6, clock_cells, CLOCK_CELLS);
+    lv_obj_align(clock_cont, LV_ALIGN_TOP_MID, 0, 4);
+    ui_extra_set_fixed_text(clock_cells, CLOCK_CELLS, "00:00:00");
+    lv_obj_add_flag(clock_cont, LV_OBJ_FLAG_HIDDEN);
+
+    /* 1 Hz UI timer: uptime clock + video info label */
+    lv_timer_create(ui_extra_clock_timer_cb, 1000, NULL);
 
     // Redirect to the main page
     ui_extra_goto_page(UI_PAGE_MAIN);

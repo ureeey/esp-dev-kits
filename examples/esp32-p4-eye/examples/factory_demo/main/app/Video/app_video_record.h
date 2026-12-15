@@ -1,9 +1,11 @@
 #ifndef APP_VIDEO_RECORD_H
 #define APP_VIDEO_RECORD_H
 
+#include "linux/videodev2.h"
+
 /**
  * @brief Initialize video recording module
- * 
+ *
  * @return ESP_OK on success, error code otherwise
  */
 esp_err_t app_video_record_init(void);
@@ -28,8 +30,25 @@ bool app_video_record_submit_frame(uint8_t *camera_buf, uint32_t width, uint32_t
                                    const struct v4l2_buffer *vbuf);
 
 /**
+ * @brief Get the actual recording fps (EMA, integer)
+ *
+ * Updated at capture time while recording; holds the last value between
+ * recordings. 0 until the first recording this boot.
+ *
+ * @return Actual fps, or 0 if never recorded
+ */
+uint32_t app_video_record_get_actual_fps(void);
+
+/**
+ * @brief Whether a recording is currently in progress
+ *
+ * @return true while recording, false otherwise
+ */
+bool app_video_record_is_recording(void);
+
+/**
  * @brief Set video resolution
- * 
+ *
  * @param resolution Resolution enum value
  * @return ESP_OK on success, error code otherwise
  */

@@ -133,6 +133,7 @@ static uint8_t *s_h264_out_buf = NULL;
 static uint32_t s_h264_out_size = 0;
 static uint8_t s_spec_buf[512];   /* startcode+SPS+startcode+PPS for the muxer */
 static uint32_t jpg_size = 0;
+static int64_t s_last_encode_us = 0;   /* encode-side fps EMA timestamp */
 
 /* Parallel encode pipeline (Plan 3, zero-copy): the capture task hands the
  * camera buffer itself (no memcpy) to the encode task with a v4l2 snapshot;
@@ -166,9 +167,19 @@ static void app_video_record_teardown_encode(void);
 
 /* Public function implementations */
 
+uint32_t app_video_record_get_actual_fps(void)
+{
+    return recorder_ctx.actual_fps / 100;
+}
+
+bool app_video_record_is_recording(void)
+{
+    return recorder_ctx.recording;
+}
+
 /**
  * @brief Set video resolution
- * 
+ *
  * @param resolution Resolution enum value
  * @return ESP_OK on success, error code otherwise
  */
@@ -286,7 +297,8 @@ esp_err_t app_video_stream_start_recording(void)
     recorder_ctx.last_video_pts = 0;
     recorder_ctx.last_audio_pts = 0;
     recorder_ctx.last_frame_time = 0;
-    recorder_ctx.actual_fps = 1500;  // Reset to 15fps (x100) initial estimate
+    recorder_ctx.actual_fps = 0;  // Reset: climbs from 0 as frames encode
+    s_last_encode_us = 0;
     recorder_ctx.dynamic_audio_offset = 0;  // Reset dynamic audio offset
     memset(&recorder_ctx.audio_quality, 0, sizeof(audio_quality_t));  // Reset audio quality stats
 
@@ -679,16 +691,10 @@ bool app_video_record_submit_frame(uint8_t *camera_buf, uint32_t width, uint32_t
         time_since_last_frame = (current_time - recorder_ctx.last_frame_time) / 1000;
     }
 
-    // Update actual FPS measurement (using exponential moving average)
-    if (recorder_ctx.video_frame_count > 1 && time_since_last_frame > 0) {
-        uint32_t instantaneous_fps = 100000 / time_since_last_frame; // FPS x100
-        recorder_ctx.actual_fps = (recorder_ctx.actual_fps * 90 + instantaneous_fps * 10) / 100;
-        if (recorder_ctx.actual_fps < 500) {
-            recorder_ctx.actual_fps = 500;
-        } else if (recorder_ctx.actual_fps > 3000) {
-            recorder_ctx.actual_fps = 3000;
-        }
-    }
+    /* NOTE: the actual-fps EMA is NOT updated here. Capture-side submit
+     * intervals bunch up (buffered DQBUFs + preview decimation deliver two
+     * frames back-to-back) and would overestimate the fps. It is measured
+     * on encoded frames in take_and_save_video() instead. */
     recorder_ctx.last_frame_time = current_time;
 
     uint32_t frame_time = esp_timer_get_time() / 1000 - recorder_ctx.start_time;
@@ -768,6 +774,23 @@ static esp_err_t take_and_save_video(uint8_t *camera_buf, uint32_t width, uint32
     if (s_h264_enc == NULL) {
         return ESP_ERR_INVALID_STATE;
     }
+
+    /* Actual fps EMA, measured on ENCODED frames (the true recorded rate).
+     * Encode-start intervals equal the encode cycle (~46ms => ~21.7fps). */
+    int64_t enc_now = esp_timer_get_time();
+    if (s_last_encode_us != 0 && recorder_ctx.video_frame_count > 0) {
+        int64_t dt_ms = (enc_now - s_last_encode_us) / 1000;
+        if (dt_ms > 0) {
+            uint32_t instantaneous_fps = 100000 / dt_ms; // FPS x100
+            recorder_ctx.actual_fps = (recorder_ctx.actual_fps * 90 + instantaneous_fps * 10) / 100;
+            if (recorder_ctx.actual_fps < 500) {
+                recorder_ctx.actual_fps = 500;
+            } else if (recorder_ctx.actual_fps > 3000) {
+                recorder_ctx.actual_fps = 3000;
+            }
+        }
+    }
+    s_last_encode_us = enc_now;
 
     /* PTS is assigned at capture time (see app_video_record_submit_frame) */
     uint32_t frame_time = pts_ms;

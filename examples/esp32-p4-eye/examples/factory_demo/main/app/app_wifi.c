@@ -3,6 +3,12 @@
  *
  * Transport: SDIO 4-bit (CMD=27 CLK=28 D0=29 D1=30 D2=31 D3=32, RST=9),
  * configured via the official ESP32-P4-EYE board profile in esp_hosted Kconfig.
+ *
+ * Stage 0 (2026-12-15): connect + NVS credential storage + auto-connect.
+ * 'wifi connect' stores credentials in NVS ("wifi_cfg"); the next time WiFi
+ * is brought up (first use of the WiFi page / console command) the board
+ * reconnects automatically. After an unexpected disconnect it retries every
+ * 5 s; 'wifi forget' erases the credentials and stops the retry.
  */
 
 #include <string.h>
@@ -13,13 +19,144 @@
 #include "esp_wifi.h"
 #include "esp_netif.h"
 #include "esp_event.h"
+#include "esp_timer.h"
+#include "nvs_flash.h"
+
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "freertos/event_groups.h"
 
 #include "app_hosted.h"
 #include "app_wifi.h"
 
 static const char *TAG = "app_wifi";
 
+#define APP_WIFI_NVS_NS           "wifi_cfg"
+#define APP_WIFI_NVS_SSID         "ssid"
+#define APP_WIFI_NVS_PASS         "pass"
+#define APP_WIFI_CONN_TIMEOUT_MS  15000
+#define APP_WIFI_RETRY_MS         5000
+
+#define WIFI_EVT_GOT_IP            BIT0
+#define WIFI_EVT_DISCONNECT        BIT1
+
 static bool s_wifi_started = false;
+static bool s_connected = false;
+static char s_ip[16];
+static EventGroupHandle_t s_wifi_evt = NULL;
+static esp_timer_handle_t s_retry_timer = NULL;
+
+/*--------------- NVS credential helpers ---------------*/
+
+static esp_err_t wifi_nvs_save(const char *ssid, const char *pass)
+{
+    nvs_handle_t h;
+    esp_err_t ret = nvs_open(APP_WIFI_NVS_NS, NVS_READWRITE, &h);
+    if (ret != ESP_OK) {
+        return ret;
+    }
+    ret = nvs_set_str(h, APP_WIFI_NVS_SSID, ssid);
+    if (ret == ESP_OK) {
+        ret = nvs_set_str(h, APP_WIFI_NVS_PASS, pass);
+    }
+    if (ret == ESP_OK) {
+        ret = nvs_commit(h);
+    }
+    nvs_close(h);
+    return ret;
+}
+
+static esp_err_t wifi_nvs_load(char *ssid, size_t ssid_len, char *pass, size_t pass_len)
+{
+    nvs_handle_t h;
+    esp_err_t ret = nvs_open(APP_WIFI_NVS_NS, NVS_READONLY, &h);
+    if (ret != ESP_OK) {
+        return ret;
+    }
+    ret = nvs_get_str(h, APP_WIFI_NVS_SSID, ssid, &ssid_len);
+    if (ret == ESP_OK) {
+        ret = nvs_get_str(h, APP_WIFI_NVS_PASS, pass, &pass_len);
+    }
+    nvs_close(h);
+    return ret;
+}
+
+static esp_err_t wifi_nvs_erase(void)
+{
+    nvs_handle_t h;
+    esp_err_t ret = nvs_open(APP_WIFI_NVS_NS, NVS_READWRITE, &h);
+    if (ret != ESP_OK) {
+        return ret;
+    }
+    ret = nvs_erase_all(h);
+    if (ret == ESP_OK) {
+        ret = nvs_commit(h);
+    }
+    nvs_close(h);
+    return ret;
+}
+
+/*--------------- connect / reconnect ---------------*/
+
+static void wifi_set_config_and_connect(const char *ssid, const char *pass)
+{
+    wifi_config_t cfg = {0};
+    strlcpy((char *)cfg.sta.ssid, ssid, sizeof(cfg.sta.ssid));
+    strlcpy((char *)cfg.sta.password, pass, sizeof(cfg.sta.password));
+    if (esp_wifi_set_config(WIFI_IF_STA, &cfg) == ESP_OK) {
+        esp_wifi_connect();
+    }
+}
+
+static void wifi_retry_timer_cb(void *arg)
+{
+    char ssid[33] = {0};
+    char pass[65] = {0};
+    if (s_connected ||
+        wifi_nvs_load(ssid, sizeof(ssid), pass, sizeof(pass)) != ESP_OK || ssid[0] == '\0') {
+        return;
+    }
+    ESP_LOGI(TAG, "Reconnecting to \"%s\"...", ssid);
+    wifi_set_config_and_connect(ssid, pass);
+}
+
+/*--------------- WiFi / IP event handler ---------------*/
+
+static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, void *data)
+{
+    if (base == WIFI_EVENT) {
+        if (id == WIFI_EVENT_STA_START) {
+            /* Auto-connect with stored credentials. STA_START fires whenever
+             * the lazy esp-hosted link is brought up for the first time. */
+            char ssid[33] = {0};
+            char pass[65] = {0};
+            if (wifi_nvs_load(ssid, sizeof(ssid), pass, sizeof(pass)) == ESP_OK && ssid[0] != '\0') {
+                ESP_LOGI(TAG, "Stored credentials found, auto-connecting to \"%s\"", ssid);
+                wifi_set_config_and_connect(ssid, pass);
+            } else {
+                ESP_LOGI(TAG, "No stored credentials (use 'wifi connect <ssid> <password>')");
+            }
+        } else if (id == WIFI_EVENT_STA_DISCONNECTED) {
+            wifi_event_sta_disconnected_t *d = (wifi_event_sta_disconnected_t *)data;
+            s_connected = false;
+            s_ip[0] = '\0';
+            xEventGroupSetBits(s_wifi_evt, WIFI_EVT_DISCONNECT);
+            ESP_LOGW(TAG, "Disconnected, reason=%d", d->reason);
+            /* Retry every 5 s while credentials exist; 'wifi forget' stops it */
+            char ssid[33] = {0};
+            char pass[65] = {0};
+            if (wifi_nvs_load(ssid, sizeof(ssid), pass, sizeof(pass)) == ESP_OK && ssid[0] != '\0') {
+                esp_timer_start_once(s_retry_timer, APP_WIFI_RETRY_MS * 1000);
+            }
+        }
+    } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
+        ip_event_got_ip_t *e = (ip_event_got_ip_t *)data;
+        esp_ip4addr_ntoa(&e->ip_info.ip, s_ip, sizeof(s_ip));
+        s_connected = true;
+        xEventGroupSetBits(s_wifi_evt, WIFI_EVT_GOT_IP);
+        ESP_LOGI(TAG, "Connected! IP: %s", s_ip);
+    }
+}
 
 esp_err_t app_wifi_init(void)
 {
@@ -59,6 +196,24 @@ esp_err_t app_wifi_init(void)
                  esp_err_to_name(ret), ret);
         return ret;
     }
+
+    /* Event group for connect verdicts ('wifi connect' blocks on it) */
+    s_wifi_evt = xEventGroupCreate();
+
+    esp_timer_create_args_t targs = {
+        .callback = wifi_retry_timer_cb,
+        .name = "wifi_retry",
+    };
+    ret = esp_timer_create(&targs, &s_retry_timer);
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "esp_timer_create failed: %s", esp_err_to_name(ret));
+        return ret;
+    }
+
+    /* Registered before esp_wifi_start so STA_START auto-connect works */
+    ESP_ERROR_CHECK(esp_event_handler_register(WIFI_EVENT, ESP_EVENT_ANY_ID, &wifi_event_handler, NULL));
+    ESP_ERROR_CHECK(esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP, &wifi_event_handler, NULL));
+
     ret = esp_wifi_set_mode(WIFI_MODE_STA);
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "esp_wifi_set_mode failed: %s", esp_err_to_name(ret));
@@ -72,6 +227,67 @@ esp_err_t app_wifi_init(void)
     ESP_LOGI(TAG, "WiFi STA started");
 
     return ESP_OK;
+}
+
+esp_err_t app_wifi_connect(const char *ssid, const char *pass)
+{
+    esp_err_t ret = app_wifi_init();
+    if (ret != ESP_OK) {
+        return ret;
+    }
+
+    /* Abort any in-flight connection, drain its stale events, then connect */
+    esp_wifi_disconnect();
+    vTaskDelay(pdMS_TO_TICKS(200));
+    xEventGroupClearBits(s_wifi_evt, WIFI_EVT_GOT_IP | WIFI_EVT_DISCONNECT);
+
+    wifi_set_config_and_connect(ssid, pass);
+    ESP_LOGI(TAG, "Connecting to \"%s\"...", ssid);
+
+    /* Save credentials so the board auto-connects on next WiFi bring-up */
+    ret = wifi_nvs_save(ssid, pass);
+    if (ret != ESP_OK) {
+        ESP_LOGW(TAG, "NVS save failed: %s", esp_err_to_name(ret));
+    }
+
+    EventBits_t bits = xEventGroupWaitBits(s_wifi_evt, WIFI_EVT_GOT_IP | WIFI_EVT_DISCONNECT,
+                                           pdTRUE, pdFALSE,
+                                           pdMS_TO_TICKS(APP_WIFI_CONN_TIMEOUT_MS));
+    if (bits & WIFI_EVT_GOT_IP) {
+        return ESP_OK;
+    }
+    if (bits & WIFI_EVT_DISCONNECT) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    return ESP_ERR_TIMEOUT;
+}
+
+esp_err_t app_wifi_forget(void)
+{
+    /* Erase first: the disconnect event then finds no credentials and
+     * does not arm the retry timer */
+    esp_err_t ret = wifi_nvs_erase();
+    if (ret != ESP_OK) {
+        return ret;
+    }
+    if (s_wifi_started) {
+        esp_timer_stop(s_retry_timer);
+        esp_wifi_disconnect();
+    }
+    s_connected = false;
+    s_ip[0] = '\0';
+    ESP_LOGI(TAG, "WiFi credentials erased");
+    return ESP_OK;
+}
+
+bool app_wifi_is_connected(void)
+{
+    return s_connected;
+}
+
+void app_wifi_get_ip(char *buf, size_t len)
+{
+    snprintf(buf, len, "%s", (s_ip[0] != '\0') ? s_ip : "-");
 }
 
 #define APP_WIFI_MAX_AP  10

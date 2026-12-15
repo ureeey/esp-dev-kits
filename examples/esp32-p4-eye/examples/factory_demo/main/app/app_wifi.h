@@ -37,6 +37,40 @@ int app_wifi_scan(void);
  */
 int app_wifi_scan_sorted(wifi_ap_record_t **records, uint16_t *num);
 
+/**
+ * @brief Connect to an AP and store credentials in NVS for auto-connect
+ *
+ * Brings up WiFi if needed (lazy esp-hosted link), connects to the given AP
+ * and saves ssid/password to NVS ("wifi_cfg"). The next time WiFi is brought
+ * up the board reconnects automatically. Blocks up to ~15 s waiting for the
+ * connection verdict.
+ *
+ * @param ssid      AP SSID (max 32 chars)
+ * @param password  AP password (max 64 chars)
+ * @return ESP_OK on connected (IP obtained),
+ *         ESP_ERR_INVALID_STATE if disconnected (bad password / AP out of range),
+ *         ESP_ERR_TIMEOUT if no verdict within 15 s,
+ *         ESP_FAIL if WiFi bring-up failed
+ */
+esp_err_t app_wifi_connect(const char *ssid, const char *password);
+
+/**
+ * @brief Disconnect and erase stored credentials (stops auto-connect / retry)
+ *
+ * @return ESP_OK on success
+ */
+esp_err_t app_wifi_forget(void);
+
+/**
+ * @brief Whether WiFi is currently connected with an IP address
+ */
+bool app_wifi_is_connected(void);
+
+/**
+ * @brief Copy the current STA IP address to buf ("-" if not connected)
+ */
+void app_wifi_get_ip(char *buf, size_t len);
+
 #ifdef __cplusplus
 }
 #endif

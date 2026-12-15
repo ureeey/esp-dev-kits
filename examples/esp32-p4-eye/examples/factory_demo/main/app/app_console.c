@@ -138,11 +138,59 @@ static int cmd_sd(int argc, char **argv)
 static int cmd_wifi(int argc, char **argv)
 {
     /* Lazy WiFi: bring up the SDIO link on first use (not at boot) */
-    if (app_wifi_init() != ESP_OK) {
-        printf("WiFi bring-up failed\n");
-        return 1;
+    const char *sub = (argc >= 2) ? argv[1] : "scan";
+
+    if (strcmp(sub, "scan") == 0) {
+        if (app_wifi_init() != ESP_OK) {
+            printf("WiFi bring-up failed\n");
+            return 1;
+        }
+        return app_wifi_scan();
     }
-    return app_wifi_scan();
+
+    if (strcmp(sub, "connect") == 0) {
+        if (argc < 4) {
+            printf("usage: wifi connect <ssid> <password>\n");
+            return 1;
+        }
+        esp_err_t ret = app_wifi_connect(argv[2], argv[3]);
+        if (ret != ESP_OK) {
+            printf("Connect failed: %s\n", esp_err_to_name(ret));
+            return 1;
+        }
+        char ip[16];
+        app_wifi_get_ip(ip, sizeof(ip));
+        printf("Connected! IP: %s (credentials saved, auto-connects next time)\n", ip);
+        return 0;
+    }
+
+    if (strcmp(sub, "forget") == 0) {
+        esp_err_t ret = app_wifi_forget();
+        if (ret != ESP_OK) {
+            printf("Forget failed: %s\n", esp_err_to_name(ret));
+            return 1;
+        }
+        printf("WiFi credentials erased, disconnected\n");
+        return 0;
+    }
+
+    if (strcmp(sub, "status") == 0) {
+        if (app_wifi_init() != ESP_OK) {
+            printf("WiFi bring-up failed\n");
+            return 1;
+        }
+        if (app_wifi_is_connected()) {
+            char ip[16];
+            app_wifi_get_ip(ip, sizeof(ip));
+            printf("WiFi: connected, IP: %s\n", ip);
+        } else {
+            printf("WiFi: not connected\n");
+        }
+        return 0;
+    }
+
+    printf("usage: wifi [scan] | connect <ssid> <password> | forget | status\n");
+    return 1;
 }
 
 /*--------------- command: ble ---------------*/
@@ -243,8 +291,8 @@ static const esp_console_cmd_t s_console_cmds[] = {
     },
     {
         .command = "wifi",
-        .help = "WiFi scan (coming soon)",
-        .hint = NULL,
+        .help = "WiFi scan / connect / credentials",
+        .hint = "scan | connect <ssid> <pass> | forget | status",
         .func = &cmd_wifi,
     },
     {

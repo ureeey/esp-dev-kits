@@ -9,6 +9,9 @@
 #include <string.h>
 #include "esp_log.h"
 #include "esp_timer.h"
+#include "esp_heap_caps.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 #include "esp_private/esp_cache_private.h"
 #include "driver/ppa.h"
 #include "driver/jpeg_encode.h"
@@ -117,13 +120,13 @@ static const uint32_t photo_resolution_height[PHOTO_RESOLUTION_MAX] = {480, 720,
 static uint8_t *jpg_buf = NULL;
 static size_t rx_buffer_size = 0;
 
-/* H264 encoder state (P4 v3.x HW encoder, packed UYVY input) */
+/* H264 encoder state (P4 v3.x HW encoder, YUV420 O_UYY_E_VYY input) */
 #define H264_RES_WIDTH       1920
 #define H264_RES_HEIGHT      1080
 #define H264_BITRATE         (8 * 1024 * 1024)   /* 8 Mbps */
 #define H264_GOP             30
 #define H264_FPS             30
-#define H264_IN_FRAME_SIZE   (H264_RES_WIDTH * H264_RES_HEIGHT * 2)  /* UYVY */
+#define H264_IN_FRAME_SIZE   (H264_RES_WIDTH * H264_RES_HEIGHT * 3 / 2)  /* O_UYY_E_VYY: 1.5 B/px */
 
 static esp_h264_enc_handle_t s_h264_enc = NULL;
 static uint8_t *s_h264_out_buf = NULL;
@@ -131,12 +134,35 @@ static uint32_t s_h264_out_size = 0;
 static uint8_t s_spec_buf[512];   /* startcode+SPS+startcode+PPS for the muxer */
 static uint32_t jpg_size = 0;
 
+/* Parallel encode pipeline (Plan 3, zero-copy): the capture task hands the
+ * camera buffer itself (no memcpy) to the encode task with a v4l2 snapshot;
+ * the encode task runs on the other core so the blocking H264 encode
+ * (~35ms) overlaps the next sensor capture (~40ms), then returns the
+ * buffer with app_video_qbuf_frame(). */
+#define ENCODE_QUEUE_DEPTH      3
+#define ENCODE_TASK_STACK_SIZE  (8 * 1024)
+
+typedef struct {
+    uint8_t *buf;               /* camera buffer (owned until QBUF) */
+    struct v4l2_buffer vbuf;    /* snapshot for the deferred QBUF */
+    uint32_t pts_ms;
+} encode_frame_t;
+
+static QueueHandle_t     s_enc_queue = NULL;   /* frames handed to the encode task */
+static SemaphoreHandle_t s_encode_done_sem = NULL;
+static TaskHandle_t      s_encode_task_handle = NULL;
+static StaticTask_t      s_encode_task_tcb;
+static StackType_t      *s_encode_task_stack = NULL;
+
 /* Forward declarations */
 static esp_err_t init_mp4_muxer(uint32_t width, uint32_t height, uint8_t *spec_info, int spec_info_len);
 static esp_err_t deinit_mp4_muxer(void);
 static int get_next_file_number(const char *dir_path);
 static int file_pattern_cb(char *file_name, int len, int slice_idx);
 static void audio_capture_encode_task(void *pvParameters);
+static void encode_task(void *arg);
+static esp_err_t take_and_save_video(uint8_t *camera_buf, uint32_t width, uint32_t height, uint32_t pts_ms);
+static void app_video_record_teardown_encode(void);
 
 /* Public function implementations */
 
@@ -210,7 +236,7 @@ esp_err_t app_video_stream_start_recording(void)
      * IDR. */
     if (s_h264_enc == NULL) {
         esp_h264_enc_cfg_t h264_cfg = {
-            .pic_type = ESP_H264_RAW_FMT_UYVY,   /* packed YUV422, ISP native */
+            .pic_type = ESP_H264_RAW_FMT_O_UYY_E_VYY,   /* YUV420 semi-planar interleaved, ISP native */
             .gop = H264_GOP,
             .fps = H264_FPS,
             .res = { .width = H264_RES_WIDTH, .height = H264_RES_HEIGHT },
@@ -251,7 +277,7 @@ esp_err_t app_video_stream_start_recording(void)
             }
             return ESP_FAIL;
         }
-        ESP_LOGI(TAG, "H264 encoder ready (UYVY %dx%d, %d kbps)",
+        ESP_LOGI(TAG, "H264 encoder ready (YUV420 %dx%d, %d kbps)",
                  H264_RES_WIDTH, H264_RES_HEIGHT, H264_BITRATE / 1024);
     }
 
@@ -267,8 +293,40 @@ esp_err_t app_video_stream_start_recording(void)
     // Set recording flag
     recorder_ctx.recording = true;
     recorder_ctx.start_time = esp_timer_get_time() / 1000;
-    
+
     ESP_LOGI(TAG, "Recording started at %lu", recorder_ctx.start_time);
+
+    /* Encode queue + encode task: the capture task hands camera buffers in
+     * (zero-copy), the encode task consumes them on core 1 so H264 encoding
+     * overlaps the next sensor capture. Created AFTER the recording flag,
+     * otherwise the task exits on its first empty-queue check. */
+    s_enc_queue = xQueueCreate(ENCODE_QUEUE_DEPTH, sizeof(encode_frame_t));
+    s_encode_done_sem = xSemaphoreCreateBinary();
+    bool queue_ok = (s_enc_queue && s_encode_done_sem);
+    if (queue_ok) {
+        s_encode_task_stack = heap_caps_malloc(ENCODE_TASK_STACK_SIZE,
+                                               MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (s_encode_task_stack == NULL) {
+            queue_ok = false;
+        }
+    }
+    if (!queue_ok) {
+        ESP_LOGE(TAG, "no PSRAM for encode queue/task");
+        recorder_ctx.recording = false;
+        app_video_record_teardown_encode();
+        return ESP_FAIL;
+    }
+
+    s_encode_task_handle = xTaskCreateStaticPinnedToCore(encode_task, "h264_enc",
+                                                        ENCODE_TASK_STACK_SIZE / sizeof(StackType_t), NULL,
+                                                        5, s_encode_task_stack, &s_encode_task_tcb, 1);
+    if (s_encode_task_handle == NULL) {
+        ESP_LOGE(TAG, "failed to create encode task");
+        recorder_ctx.recording = false;
+        app_video_record_teardown_encode();
+        return ESP_FAIL;
+    }
+    ESP_LOGI(TAG, "encode task started on core 1");
 
     // Create audio capture and encode task
     xTaskCreatePinnedToCore(audio_capture_encode_task, "audio_cap_enc_task", 4096, NULL, 5, &recorder_ctx.audio_capture_task_handle, 0);
@@ -304,6 +362,17 @@ esp_err_t app_video_stream_stop_recording(void)
             }
         }
         recorder_ctx.audio_capture_task_handle = NULL;
+    }
+
+    /* Wait for the encode task to drain and exit before tearing down the
+     * muxer/encoder it is using. */
+    if (s_encode_done_sem != NULL) {
+        if (xSemaphoreTake(s_encode_done_sem, pdMS_TO_TICKS(3000)) != pdTRUE) {
+            ESP_LOGW(TAG, "encode task did not exit in time, force deleting");
+            vTaskDelete(s_encode_task_handle);
+            s_encode_task_handle = NULL;
+        }
+        app_video_record_teardown_encode();
     }
 
     // Close PCM encoder
@@ -559,19 +628,45 @@ static int extract_sps_pps(const uint8_t *stream, uint32_t len,
 }
 
 /**
- * @brief Process and save a video frame (H264)
- *
- * @param camera_buf Camera buffer containing the frame (packed UYVY)
- * @param width Image width
- * @param height Image height
- * @return ESP_OK on success, error code otherwise
+ * @brief Free the encode queue and task stack (call only when the encode
+ *        task is no longer running)
  */
-esp_err_t take_and_save_video(uint8_t *camera_buf, uint32_t width, uint32_t height)
+static void app_video_record_teardown_encode(void)
 {
-    esp_err_t ret = ESP_OK;
+    if (s_encode_task_stack) {
+        heap_caps_free(s_encode_task_stack);
+        s_encode_task_stack = NULL;
+    }
+    if (s_enc_queue) {
+        vQueueDelete(s_enc_queue);
+        s_enc_queue = NULL;
+    }
+    if (s_encode_done_sem) {
+        vSemaphoreDelete(s_encode_done_sem);
+        s_encode_done_sem = NULL;
+    }
+    s_encode_task_handle = NULL;
+}
 
-    if (s_h264_enc == NULL) {
-        return ESP_ERR_INVALID_STATE;
+/**
+ * @brief Submit a camera frame for background H264 encoding (zero-copy)
+ *
+ * Called from the video stream task. Hands the camera buffer directly to
+ * the encode task (no copy) together with a snapshot of its v4l2 buffer,
+ * so the encode task can return the buffer via app_video_qbuf_frame()
+ * after the H264 encode + muxer write.
+ *
+ * Pacing, FPS statistics and PTS assignment happen here at capture time,
+ * so file timestamps reflect capture, not encode, time.
+ *
+ * @return true if the frame ownership was transferred to the encode task
+ *         (the caller must then skip QBUF), false otherwise
+ */
+bool app_video_record_submit_frame(uint8_t *camera_buf, uint32_t width, uint32_t height,
+                                   const struct v4l2_buffer *vbuf)
+{
+    if (!recorder_ctx.recording || s_enc_queue == NULL || vbuf == NULL) {
+        return false;
     }
 
     // Maintain consistent frame rate by regulating timing
@@ -602,21 +697,100 @@ esp_err_t take_and_save_video(uint8_t *camera_buf, uint32_t width, uint32_t heig
     }
     recorder_ctx.last_video_pts = frame_time;
 
-    /* Encode: the ISP frame is packed UYVY, the P4 v3.x encoder's input */
+    encode_frame_t item = {
+        .buf = camera_buf,
+        .vbuf = *vbuf,
+        .pts_ms = frame_time,
+    };
+
+    if (xQueueSend(s_enc_queue, &item, 0) != pdTRUE) {
+        /* Queue full: the encoder is behind. Drop the frame and let the
+         * stream task recycle the buffer with the normal QBUF. */
+        static uint32_t s_drop_cnt = 0;
+        if ((++s_drop_cnt % 50) == 1) {
+            ESP_LOGW(TAG, "encode queue full, dropped frame (%lu total)", s_drop_cnt);
+        }
+        return false;
+    }
+
+    return true;
+}
+
+/**
+ * @brief Encode task: consumes frames on core 1 so the blocking
+ *        esp_h264_enc_process overlaps the next sensor capture, then
+ *        returns each camera buffer with app_video_qbuf_frame()
+ */
+static void encode_task(void *arg)
+{
+    while (1) {
+        encode_frame_t item;
+        if (xQueueReceive(s_enc_queue, &item, 0) != pdTRUE) {
+            if (!recorder_ctx.recording) {
+                break;   /* recording stopped and the queue is drained */
+            }
+            vTaskDelay(pdMS_TO_TICKS(2));
+            continue;
+        }
+        if (!recorder_ctx.recording) {
+            /* Recording just stopped: return the buffer without encoding. */
+            app_video_qbuf_frame(&item.vbuf);
+            break;
+        }
+        esp_err_t ret = take_and_save_video(item.buf, H264_RES_WIDTH, H264_RES_HEIGHT,
+                                            item.pts_ms);
+        if (ret != ESP_OK) {
+            ESP_LOGW(TAG, "encode frame failed: 0x%x", ret);
+        }
+        app_video_qbuf_frame(&item.vbuf);
+    }
+
+    if (s_encode_done_sem) {
+        xSemaphoreGive(s_encode_done_sem);
+    }
+    ESP_LOGI(TAG, "encode task exited");
+    vTaskDelete(NULL);
+}
+
+/**
+ * @brief Process and save a video frame (H264)
+ *
+ * @param camera_buf Buffer containing the frame (YUV420 O_UYY_E_VYY)
+ * @param width Image width
+ * @param height Image height
+ * @param pts_ms Frame PTS in ms, assigned at capture time
+ * @return ESP_OK on success, error code otherwise
+ */
+static esp_err_t take_and_save_video(uint8_t *camera_buf, uint32_t width, uint32_t height, uint32_t pts_ms)
+{
+    esp_err_t ret = ESP_OK;
+
+    if (s_h264_enc == NULL) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    /* PTS is assigned at capture time (see app_video_record_submit_frame) */
+    uint32_t frame_time = pts_ms;
+
+    /* Encode: the ISP frame is YUV420 O_UYY_E_VYY - the layout the P4 v3.x
+     * encoder is spec'd for (1080p30, TRM Ch.40) */
     esp_h264_enc_in_frame_t in_frame = {
-        .raw_data = { .buffer = camera_buf, .len = width * height * 2 },
+        .raw_data = { .buffer = camera_buf, .len = width * height * 3 / 2 },
         .pts = frame_time,
     };
     esp_h264_enc_out_frame_t out_frame = { 0 };
     out_frame.raw_data.buffer = s_h264_out_buf;
     out_frame.raw_data.len = s_h264_out_size;
 
+    int64_t t_enc0 = esp_timer_get_time();
     esp_h264_err_t h264_ret = esp_h264_enc_process(s_h264_enc, &in_frame, &out_frame);
+    int64_t t_enc_us = esp_timer_get_time() - t_enc0;
     if (h264_ret != ESP_H264_ERR_OK) {
         ESP_LOGE(TAG, "H264 encode failed: %d", h264_ret);
         return ESP_FAIL;
     }
 
+    int64_t t_mux0 = esp_timer_get_time();
     xSemaphoreTake(recorder_ctx.recording_mutex, portMAX_DELAY);
     if (recorder_ctx.recording) {
         /* First frame: extract SPS/PPS from the IDR, then open the muxer */
@@ -652,6 +826,17 @@ esp_err_t take_and_save_video(uint8_t *camera_buf, uint32_t width, uint32_t heig
         }
     }
     xSemaphoreGive(recorder_ctx.recording_mutex);
+    int64_t t_mux_us = esp_timer_get_time() - t_mux0;
+
+    /* Per-frame encoder/muxer cost, averaged over every 30 frames */
+    static int64_t s_enc_us_sum = 0, s_mux_us_sum = 0;
+    static uint32_t s_timing_cnt = 0;
+    s_enc_us_sum += t_enc_us;
+    s_mux_us_sum += t_mux_us;
+    if (++s_timing_cnt % 30 == 0) {
+        ESP_LOGW(TAG, "rec timing: h264_enc avg %lld us, muxer avg %lld us",
+                 s_enc_us_sum / s_timing_cnt, s_mux_us_sum / s_timing_cnt);
+    }
 
     return ret;
 }

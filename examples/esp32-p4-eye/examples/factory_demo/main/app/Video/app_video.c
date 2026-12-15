@@ -40,6 +40,9 @@ typedef struct {
 
 static app_video_t app_camera_video;
 
+/* FD shared with the encode task so it can QBUF transferred frames */
+static int s_qbuf_fd = -1;
+
 esp_err_t app_video_main(i2c_master_bus_handle_t i2c_bus_handle)
 {
     const esp_video_init_csi_config_t base_csi_config = {
@@ -122,6 +125,7 @@ int app_video_open(char *dev, video_fmt_t init_fmt)
     }
 
     app_camera_video.video_stop_sem = xSemaphoreCreateBinary();
+    s_qbuf_fd = fd;
 
     return fd;
 exit_0:
@@ -241,19 +245,20 @@ errout:
     return ESP_FAIL;
 }
 
-static inline void video_operation_video_frame(int video_fd)
+static inline bool video_operation_video_frame(int video_fd)
 {
     app_camera_video.v4l2_buf.m.userptr = (unsigned long)app_camera_video.camera_buffer[app_camera_video.v4l2_buf.index];
     app_camera_video.v4l2_buf.length = app_camera_video.camera_buf_size;
 
     uint8_t buf_index = app_camera_video.v4l2_buf.index;
 
-    app_camera_video.user_camera_video_frame_operation_cb(
+    return app_camera_video.user_camera_video_frame_operation_cb(
                         app_camera_video.camera_buffer[buf_index],
                         buf_index,
                         app_camera_video.camera_buf_hes,
                         app_camera_video.camera_buf_ves,
-                        app_camera_video.camera_buf_size
+                        app_camera_video.camera_buf_size,
+                        &app_camera_video.v4l2_buf
                     );
 }
 
@@ -268,6 +273,20 @@ static inline esp_err_t video_free_video_frame(int video_fd)
 
 errout:
     return ESP_FAIL;
+}
+
+esp_err_t app_video_qbuf_frame(const struct v4l2_buffer *vbuf)
+{
+    if (s_qbuf_fd < 0 || vbuf == NULL) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    if (ioctl(s_qbuf_fd, VIDIOC_QBUF, vbuf) != 0) {
+        ESP_LOGE(TAG, "failed to qbuf transferred frame");
+        return ESP_FAIL;
+    }
+
+    return ESP_OK;
 }
 
 static inline esp_err_t video_stream_start(int video_fd)
@@ -316,9 +335,11 @@ static void video_stream_task(void *arg)
     while (1) {
         ESP_ERROR_CHECK(video_receive_video_frame(video_fd));
 
-        video_operation_video_frame(video_fd);
+        bool consumed = video_operation_video_frame(video_fd);
 
-        ESP_ERROR_CHECK(video_free_video_frame(video_fd));
+        if (!consumed) {
+            ESP_ERROR_CHECK(video_free_video_frame(video_fd));
+        }
 
         if(app_camera_video.video_task_delete) {
             app_camera_video.video_task_delete = false;

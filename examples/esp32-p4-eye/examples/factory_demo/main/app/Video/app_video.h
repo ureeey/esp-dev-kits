@@ -25,12 +25,26 @@ typedef enum {
 } video_fmt_t;
 
 #define EXAMPLE_CAM_DEV_PATH                (ESP_VIDEO_MIPI_CSI_DEVICE_NAME)
-#define EXAMPLE_CAM_BUF_NUM                 (2)
+#define EXAMPLE_CAM_BUF_NUM                 (4)
 
-#define APP_VIDEO_FMT                       (APP_VIDEO_FMT_YUV422)
+#define APP_VIDEO_FMT                       (APP_VIDEO_FMT_YUV420)
 
 
-typedef void (*app_video_frame_operation_cb_t)(uint8_t *camera_buf, uint8_t camera_buf_index, uint32_t camera_buf_hes, uint32_t camera_buf_ves, size_t camera_buf_len);
+/**
+ * @brief Frame operation callback
+ *
+ * Runs in the video stream task right after DQBUF. If the callback consumes
+ * the frame (e.g. hands it to the encode task), it must return true so the
+ * stream task skips QBUF - the consumer is then responsible for returning
+ * the buffer with app_video_qbuf_frame().
+ *
+ * @return true if the frame ownership was transferred, false if the caller
+ *         should recycle the buffer with QBUF as usual
+ */
+typedef bool (*app_video_frame_operation_cb_t)(uint8_t *camera_buf, uint8_t camera_buf_index,
+                                               uint32_t camera_buf_hes, uint32_t camera_buf_ves,
+                                               size_t camera_buf_len,
+                                               const struct v4l2_buffer *vbuf);
 
 /**
  * @brief Initialize the video camera.
@@ -130,6 +144,17 @@ esp_err_t app_video_stream_task_stop(int video_fd);
  * @return ESP_OK on success.
  */
 esp_err_t app_video_register_frame_operation_cb(app_video_frame_operation_cb_t operation_cb);
+
+/**
+ * @brief Return a transferred frame buffer to the capture queue (QBUF)
+ *
+ * Used by the encode task after it finishes reading a frame whose ownership
+ * was transferred to it by the frame operation callback.
+ *
+ * @param vbuf Snapshot of the v4l2 buffer taken at transfer time
+ * @return ESP_OK on success, error code otherwise
+ */
+esp_err_t app_video_qbuf_frame(const struct v4l2_buffer *vbuf);
 
 /**
  * @brief Wait for the video stream task to stop.

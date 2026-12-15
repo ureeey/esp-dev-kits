@@ -11,6 +11,7 @@
 #include <dirent.h>
 #include <stdio.h>
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "esp_private/esp_cache_private.h"
 #include "driver/ppa.h"
 #include "bsp/esp-bsp.h"
@@ -70,9 +71,9 @@ static size_t data_cache_line_size = 0;
 static ppa_srm_rotation_angle_t current_ppa_rotation = PPA_SRM_ROTATION_ANGLE_0;
 
 /* Forward declarations */
-static void camera_video_frame_operation(uint8_t *camera_buf, uint8_t camera_buf_index, 
-                                        uint32_t camera_buf_hes, uint32_t camera_buf_ves, 
-                                        size_t camera_buf_len);
+static bool camera_video_frame_operation(uint8_t *camera_buf, uint8_t camera_buf_index,
+                                        uint32_t camera_buf_hes, uint32_t camera_buf_ves,
+                                        size_t camera_buf_len, const struct v4l2_buffer *vbuf);
 
 // Callback function to handle display rotation changes and sync PPA rotation
 static void on_display_rotation_changed(lv_disp_rot_t new_rotation, qma6100_rotation_t qma_rotation, void *user_data)
@@ -359,10 +360,12 @@ esp_err_t app_video_stream_deinit(void)
  * @param camera_buf_ves Vertical resolution
  * @param camera_buf_len Buffer length
  */
-static void camera_video_frame_operation(uint8_t *camera_buf, uint8_t camera_buf_index, 
-                                        uint32_t camera_buf_hes, uint32_t camera_buf_ves, 
-                                        size_t camera_buf_len)
+static bool camera_video_frame_operation(uint8_t *camera_buf, uint8_t camera_buf_index,
+                                        uint32_t camera_buf_hes, uint32_t camera_buf_ves,
+                                        size_t camera_buf_len, const struct v4l2_buffer *vbuf)
 {
+    int64_t t0 = esp_timer_get_time();
+
     // Camera initialization check
     if(!camera_state.flags.is_initialized) {
         camera_state.init_count++;
@@ -385,22 +388,42 @@ static void camera_video_frame_operation(uint8_t *camera_buf, uint8_t camera_buf
     );
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "Failed to process frame: 0x%x", ret);
-        return;
+        return false;
     }
+    int64_t t1 = esp_timer_get_time();   // PPA done
 
     // Swap RGB565 bytes
     swap_rgb565_bytes(camera_buffer.canvas_buf[camera_buf_index], BSP_LCD_H_RES * BSP_LCD_V_RES);
+    int64_t t2 = esp_timer_get_time();   // swap done
 
     // Update display (no rotation needed as it's handled in image processing)
     bsp_display_lock(0);
     lv_canvas_set_buffer(ui_PanelCanvas, camera_buffer.canvas_buf[camera_buf_index], BSP_LCD_H_RES, BSP_LCD_V_RES, LV_IMG_CF_TRUE_COLOR);
     lv_refr_now(NULL);
     bsp_display_unlock();
+    int64_t t3 = esp_timer_get_time();   // display done
 
     // Handle video request
+    bool frame_transferred = false;
     if (camera_state.flags.is_initialized) {
         if (camera_state.flags.is_take_video && ui_extra_get_current_page() == UI_PAGE_VIDEO_MODE) {
-            take_and_save_video(camera_buf, camera_buf_hes, camera_buf_ves);
+            /* Zero-copy handoff: the encode task reads the camera buffer
+             * directly and returns it via app_video_qbuf_frame() after the
+             * H264 encode + muxer write. Return true so the stream task
+             * skips QBUF. */
+            frame_transferred = app_video_record_submit_frame(camera_buf, camera_buf_hes,
+                                                              camera_buf_ves, vbuf);
         }
     }
+    int64_t t4 = esp_timer_get_time();   // record done
+
+    /* Per-stage cost of the serialized per-frame chain, every 30th frame */
+    static uint32_t s_timing_cnt = 0;
+    if (++s_timing_cnt % 30 == 0) {
+        ESP_LOGW(TAG, "frame timing: ppa=%lld swap=%lld disp=%lld rec=%lld total=%lld ms",
+                 (t1 - t0) / 1000, (t2 - t1) / 1000, (t3 - t2) / 1000,
+                 (t4 - t3) / 1000, (t4 - t0) / 1000);
+    }
+
+    return frame_transferred;
 }

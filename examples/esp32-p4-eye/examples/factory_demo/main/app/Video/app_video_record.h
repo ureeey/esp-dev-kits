@@ -9,14 +9,23 @@
 esp_err_t app_video_record_init(void);
 
 /**
- * @brief Process and save a video frame
- * 
- * @param camera_buf Camera buffer containing the image
+ * @brief Submit a camera frame for background H264 encoding (zero-copy)
+ *
+ * Called from the video stream task. Hands the camera buffer directly to
+ * the encode task (no copy) with a snapshot of its v4l2 buffer, so the
+ * encode task can return the buffer via app_video_qbuf_frame() after the
+ * H264 encode + muxer write. Pacing, FPS statistics and PTS assignment
+ * happen here at capture time.
+ *
+ * @param camera_buf Camera buffer containing the image (YUV420 O_UYY_E_VYY)
  * @param width Image width
  * @param height Image height
- * @return ESP_OK on success, error code otherwise
+ * @param vbuf Snapshot of the frame's v4l2 buffer (for deferred QBUF)
+ * @return true if the frame ownership was transferred to the encode task
+ *         (the caller must then skip QBUF), false otherwise
  */
-esp_err_t take_and_save_video(uint8_t *camera_buf, uint32_t width, uint32_t height);
+bool app_video_record_submit_frame(uint8_t *camera_buf, uint32_t width, uint32_t height,
+                                   const struct v4l2_buffer *vbuf);
 
 /**
  * @brief Set video resolution

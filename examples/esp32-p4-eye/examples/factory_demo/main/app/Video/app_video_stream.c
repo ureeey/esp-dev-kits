@@ -379,41 +379,53 @@ static bool camera_video_frame_operation(uint8_t *camera_buf, uint8_t camera_buf
     // Use synchronized PPA rotation angle (no need for independent QMA6100 detection)
     ppa_srm_rotation_angle_t rotation_angle = current_ppa_rotation;
 
-    // Process video frame with rotation compensation
-    esp_err_t ret = app_image_process_video_frame(
-        camera_buf, camera_buf_hes, camera_buf_ves,
-        rotation_angle,
-        camera_buffer.canvas_buf[camera_buf_index], 
-        ALIGN_UP(BSP_LCD_H_RES * BSP_LCD_V_RES * 2, data_cache_line_size)
-    );
-    if (ret != ESP_OK) {
-        ESP_LOGE(TAG, "Failed to process frame: 0x%x", ret);
-        return false;
+    /* While recording, refresh the preview only every 2nd frame: the PPA is
+     * then offline half the time and stops contending with the H264 encoder
+     * DMA for the PSRAM bus (arbitration latency is the fps bottleneck).
+     * The LCD shows a 12.5fps preview, fine for a 240x240 viewfinder. */
+    bool recording = camera_state.flags.is_initialized && camera_state.flags.is_take_video &&
+                     ui_extra_get_current_page() == UI_PAGE_VIDEO_MODE;
+    static uint32_t s_preview_toggle = 0;
+    bool do_preview = !recording || ((s_preview_toggle++ & 1) == 0);
+
+    int64_t t1 = t0;
+    int64_t t2 = t0;
+    int64_t t3 = t0;
+    if (do_preview) {
+        // Process video frame with rotation compensation
+        esp_err_t ret = app_image_process_video_frame(
+            camera_buf, camera_buf_hes, camera_buf_ves,
+            rotation_angle,
+            camera_buffer.canvas_buf[camera_buf_index],
+            ALIGN_UP(BSP_LCD_H_RES * BSP_LCD_V_RES * 2, data_cache_line_size)
+        );
+        if (ret != ESP_OK) {
+            ESP_LOGE(TAG, "Failed to process frame: 0x%x", ret);
+            return false;
+        }
+        t1 = esp_timer_get_time();   // PPA done
+
+        // Swap RGB565 bytes
+        swap_rgb565_bytes(camera_buffer.canvas_buf[camera_buf_index], BSP_LCD_H_RES * BSP_LCD_V_RES);
+        t2 = esp_timer_get_time();   // swap done
+
+        // Update display (no rotation needed as it's handled in image processing)
+        bsp_display_lock(0);
+        lv_canvas_set_buffer(ui_PanelCanvas, camera_buffer.canvas_buf[camera_buf_index], BSP_LCD_H_RES, BSP_LCD_V_RES, LV_IMG_CF_TRUE_COLOR);
+        lv_refr_now(NULL);
+        bsp_display_unlock();
+        t3 = esp_timer_get_time();   // display done
     }
-    int64_t t1 = esp_timer_get_time();   // PPA done
-
-    // Swap RGB565 bytes
-    swap_rgb565_bytes(camera_buffer.canvas_buf[camera_buf_index], BSP_LCD_H_RES * BSP_LCD_V_RES);
-    int64_t t2 = esp_timer_get_time();   // swap done
-
-    // Update display (no rotation needed as it's handled in image processing)
-    bsp_display_lock(0);
-    lv_canvas_set_buffer(ui_PanelCanvas, camera_buffer.canvas_buf[camera_buf_index], BSP_LCD_H_RES, BSP_LCD_V_RES, LV_IMG_CF_TRUE_COLOR);
-    lv_refr_now(NULL);
-    bsp_display_unlock();
-    int64_t t3 = esp_timer_get_time();   // display done
 
     // Handle video request
     bool frame_transferred = false;
-    if (camera_state.flags.is_initialized) {
-        if (camera_state.flags.is_take_video && ui_extra_get_current_page() == UI_PAGE_VIDEO_MODE) {
-            /* Zero-copy handoff: the encode task reads the camera buffer
-             * directly and returns it via app_video_qbuf_frame() after the
-             * H264 encode + muxer write. Return true so the stream task
-             * skips QBUF. */
-            frame_transferred = app_video_record_submit_frame(camera_buf, camera_buf_hes,
-                                                              camera_buf_ves, vbuf);
-        }
+    if (recording) {
+        /* Zero-copy handoff: the encode task reads the camera buffer
+         * directly and returns it via app_video_qbuf_frame() after the
+         * H264 encode + muxer write. Return true so the stream task
+         * skips QBUF. */
+        frame_transferred = app_video_record_submit_frame(camera_buf, camera_buf_hes,
+                                                          camera_buf_ves, vbuf);
     }
     int64_t t4 = esp_timer_get_time();   // record done
 

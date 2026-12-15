@@ -858,7 +858,7 @@ static esp_err_t init_mp4_muxer(uint32_t width, uint32_t height, uint8_t *spec_i
     base_cfg->muxer_type = ESP_MUXER_TYPE_MP4;
     base_cfg->url_pattern = file_pattern_cb;
     base_cfg->slice_duration = FILE_SLICE_DURATION;
-    base_cfg->ram_cache_size = 32 * 1024;  // 32KB cache
+    base_cfg->ram_cache_size = 128 * 1024;  // 128KB: flush every ~4-5 frames, amortizes the per-flush SD busy wait (+96KB internal SRAM)
     mp4_cfg.display_in_order = true;
     
     // Open muxer

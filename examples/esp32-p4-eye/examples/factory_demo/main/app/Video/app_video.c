@@ -22,7 +22,9 @@ static const char *TAG = "app_video";
 
 #define MAX_BUFFER_COUNT                (6)
 #define MIN_BUFFER_COUNT                (2)
-#define VIDEO_TASK_STACK_SIZE           (4 * 1024)
+/* 6KB: 4KB overflowed (stack protection fault) when the QR decode chain
+ * (PPA driver + quirc) ran inside this task */
+#define VIDEO_TASK_STACK_SIZE           (6 * 1024)
 #define VIDEO_TASK_PRIORITY             (6)
 
 typedef struct {

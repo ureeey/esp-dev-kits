@@ -24,6 +24,7 @@
 #include "app_video_utils.h"
 #include "app_video_record.h"
 #include "app_qma6100.h"
+#include "app_qr.h"
 
 /* Constants */
 #define ALIGN_UP(num, align)    (((num) + ((align) - 1)) & ~((align) - 1))
@@ -417,6 +418,11 @@ static bool camera_video_frame_operation(uint8_t *camera_buf, uint8_t camera_buf
         t3 = esp_timer_get_time();   // display done
     }
 
+    // One-shot QR capture (WiFi config spike): decode the next frame after 'qr'
+    if (app_qr_is_pending()) {
+        app_qr_process_frame(camera_buf, camera_buf_hes, camera_buf_ves);
+    }
+
     // Handle video request
     bool frame_transferred = false;
     if (recording) {
@@ -429,10 +435,12 @@ static bool camera_video_frame_operation(uint8_t *camera_buf, uint8_t camera_buf
     }
     int64_t t4 = esp_timer_get_time();   // record done
 
-    /* Per-stage cost of the serialized per-frame chain, every 30th frame */
+    /* Per-stage cost of the serialized per-frame chain, every 30th frame.
+     * VERBOSE level: hidden by default, enable with
+     * 'log_level app_video_stream V' */
     static uint32_t s_timing_cnt = 0;
     if (++s_timing_cnt % 30 == 0) {
-        ESP_LOGW(TAG, "frame timing: ppa=%lld swap=%lld disp=%lld rec=%lld total=%lld ms",
+        ESP_LOGV(TAG, "frame timing: ppa=%lld swap=%lld disp=%lld rec=%lld total=%lld ms",
                  (t1 - t0) / 1000, (t2 - t1) / 1000, (t3 - t2) / 1000,
                  (t4 - t3) / 1000, (t4 - t0) / 1000);
     }

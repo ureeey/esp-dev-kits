@@ -30,6 +30,7 @@
 #include "app_console.h"
 #include "app_wifi.h"
 #include "app_ble.h"
+#include "app_qr.h"
 
 static const char *TAG = "app_console";
 
@@ -251,6 +252,15 @@ static int cmd_ble(int argc, char **argv)
     return 1;
 }
 
+/*--------------- command: qr ---------------*/
+static int cmd_qr(int argc, char **argv)
+{
+    app_qr_trigger_once();
+    printf("QR: capture armed — the next camera frame will be decoded\n");
+    printf("    (camera runs from boot; point the code at the lens)\n");
+    return 0;
+}
+
 /*--------------- command table ---------------*/
 static const esp_console_cmd_t s_console_cmds[] = {
     {
@@ -300,6 +310,12 @@ static const esp_console_cmd_t s_console_cmds[] = {
         .help = "BLE central: scan scales and connect (lazy bring-up)",
         .hint = "[scan [secs]] | connect <n> | disconnect [n] | status",
         .func = &cmd_ble,
+    },
+    {
+        .command = "qr",
+        .help = "Decode the QR code in the next camera frame (needs VIDEO MODE page)",
+        .hint = NULL,
+        .func = &cmd_qr,
     },
 };
 

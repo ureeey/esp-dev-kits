@@ -29,3 +29,6 @@ dependencies:
   espressif/esp_wifi_remote:
     version: ">=1.3.1"
     public: true
+
+  espressif/quirc:
+    version: "1.2.0"

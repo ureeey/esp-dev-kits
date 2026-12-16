@@ -35,9 +35,12 @@
 #include "app_video_stream.h"
 #include "app_video_utils.h"
 #include "app_video_record.h"
+#include "app_frame.h"
 
 /* Constants */
+#ifndef ALIGN_UP   /* i2c_master.h (via app_video.h) defines it too */
 #define ALIGN_UP(num, align)       (((num) + ((align) - 1)) & ~((align) - 1))
+#endif
 #define JPEG_VIDEO_QUALITY         80            // JPEG quality setting
 #define CROP_PHOTO_WIDTH           1280
 #define CROP_PHOTO_HEIGHT          960
@@ -135,18 +138,14 @@ static uint8_t s_spec_buf[512];   /* startcode+SPS+startcode+PPS for the muxer *
 static uint32_t jpg_size = 0;
 static int64_t s_last_encode_us = 0;   /* encode-side fps EMA timestamp */
 
-/* Parallel encode pipeline (Plan 3, zero-copy): the capture task hands the
- * camera buffer itself (no memcpy) to the encode task with a v4l2 snapshot;
- * the encode task runs on the other core so the blocking H264 encode
- * (~35ms) overlaps the next sensor capture (~40ms), then returns the
- * buffer with app_video_qbuf_frame(). */
+/* Branch architecture: the image_capture task hands a refcounted shared
+ * frame to the encode branch; this task encodes + muxes and releases its
+ * reference (the last releaser executes the QBUF). */
 #define ENCODE_QUEUE_DEPTH      3
 #define ENCODE_TASK_STACK_SIZE  (8 * 1024)
 
 typedef struct {
-    uint8_t *buf;               /* camera buffer (owned until QBUF) */
-    struct v4l2_buffer vbuf;    /* snapshot for the deferred QBUF */
-    uint32_t pts_ms;
+    app_frame_t *frame;         /* shared frame (refcounted; released after encode) */
 } encode_frame_t;
 
 static QueueHandle_t     s_enc_queue = NULL;   /* frames handed to the encode task */
@@ -674,10 +673,9 @@ static void app_video_record_teardown_encode(void)
  * @return true if the frame ownership was transferred to the encode task
  *         (the caller must then skip QBUF), false otherwise
  */
-bool app_video_record_submit_frame(uint8_t *camera_buf, uint32_t width, uint32_t height,
-                                   const struct v4l2_buffer *vbuf)
+bool app_video_record_submit_frame(app_frame_t *f)
 {
-    if (!recorder_ctx.recording || s_enc_queue == NULL || vbuf == NULL) {
+    if (f == NULL || !recorder_ctx.recording || s_enc_queue == NULL) {
         return false;
     }
 
@@ -702,16 +700,12 @@ bool app_video_record_submit_frame(uint8_t *camera_buf, uint32_t width, uint32_t
         frame_time = recorder_ctx.last_video_pts + 1;
     }
     recorder_ctx.last_video_pts = frame_time;
+    f->pts_ms = frame_time;
 
-    encode_frame_t item = {
-        .buf = camera_buf,
-        .vbuf = *vbuf,
-        .pts_ms = frame_time,
-    };
-
-    if (xQueueSend(s_enc_queue, &item, 0) != pdTRUE) {
+    if (xQueueSend(s_enc_queue, &f, 0) != pdTRUE) {
         /* Queue full: the encoder is behind. Drop the frame and let the
-         * stream task recycle the buffer with the normal QBUF. */
+         * router release the encode reference (frame is recycled once all
+         * remaining branches release theirs). */
         static uint32_t s_drop_cnt = 0;
         if ((++s_drop_cnt % 50) == 1) {
             ESP_LOGW(TAG, "encode queue full, dropped frame (%lu total)", s_drop_cnt);
@@ -725,7 +719,7 @@ bool app_video_record_submit_frame(uint8_t *camera_buf, uint32_t width, uint32_t
 /**
  * @brief Encode task: consumes frames on core 1 so the blocking
  *        esp_h264_enc_process overlaps the next sensor capture, then
- *        returns each camera buffer with app_video_qbuf_frame()
+ *        releases its frame reference (last releaser executes the QBUF)
  */
 static void encode_task(void *arg)
 {
@@ -740,15 +734,15 @@ static void encode_task(void *arg)
         }
         if (!recorder_ctx.recording) {
             /* Recording just stopped: return the buffer without encoding. */
-            app_video_qbuf_frame(&item.vbuf);
+            app_frame_release(item.frame);
             break;
         }
-        esp_err_t ret = take_and_save_video(item.buf, H264_RES_WIDTH, H264_RES_HEIGHT,
-                                            item.pts_ms);
+        esp_err_t ret = take_and_save_video(item.frame->buf, H264_RES_WIDTH, H264_RES_HEIGHT,
+                                            item.frame->pts_ms);
         if (ret != ESP_OK) {
             ESP_LOGW(TAG, "encode frame failed: 0x%x", ret);
         }
-        app_video_qbuf_frame(&item.vbuf);
+        app_frame_release(item.frame);
     }
 
     if (s_encode_done_sem) {

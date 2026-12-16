@@ -7,12 +7,11 @@
  * and frame processing with scaling capabilities.
  */
 
-#include <sys/stat.h> 
+#include <sys/stat.h>
 #include <dirent.h>
 #include <stdio.h>
 #include "esp_log.h"
 #include "esp_timer.h"
-#include "esp_private/esp_cache_private.h"
 #include "driver/ppa.h"
 #include "bsp/esp-bsp.h"
 
@@ -24,6 +23,8 @@
 #include "app_video_utils.h"
 #include "app_video_record.h"
 #include "app_qma6100.h"
+#include "app_frame.h"
+#include "app_preview.h"
 #include "app_qr.h"
 
 /* Constants */
@@ -50,7 +51,6 @@ typedef struct {
  * @brief Camera buffer management structure
  */
 typedef struct {
-    void *canvas_buf[EXAMPLE_CAM_BUF_NUM];
     int video_cam_fd;
 } camera_buffer_t;
 
@@ -65,11 +65,6 @@ static camera_state_t camera_state = {
 static camera_buffer_t camera_buffer = {
     .video_cam_fd = -1
 };
-
-static size_t data_cache_line_size = 0;
-
-// Current PPA rotation angle synchronized with display rotation
-static ppa_srm_rotation_angle_t current_ppa_rotation = PPA_SRM_ROTATION_ANGLE_0;
 
 /* Forward declarations */
 static bool camera_video_frame_operation(uint8_t *camera_buf, uint8_t camera_buf_index,
@@ -100,7 +95,8 @@ static void on_display_rotation_changed(lv_disp_rot_t new_rotation, qma6100_rota
             break;
     }
     
-    current_ppa_rotation = new_ppa_rotation;
+    /* Rotation state lives in the preview branch (its only consumer) */
+    app_preview_set_rotation(new_ppa_rotation);
     
     ESP_LOGI(TAG, "Video stream synchronized with display rotation: LVGL %s -> PPA %s", 
              new_rotation == LV_DISP_ROT_NONE ? "0°" :
@@ -212,13 +208,6 @@ esp_err_t app_video_stream_init(i2c_master_bus_handle_t i2c_handle)
         ESP_LOGE(TAG, "Failed to initialize video utils: 0x%x", ret);
         return ret;
     }
-    
-    // Get cache alignment
-    ret = esp_cache_get_alignment(MALLOC_CAP_SPIRAM, &data_cache_line_size);
-    if (ret != ESP_OK) {
-        ESP_LOGE(TAG, "Failed to get cache alignment: 0x%x", ret);
-        goto cleanup;
-    }
 
     // Initialize video camera
     ret = app_video_main(i2c_handle);
@@ -253,16 +242,16 @@ esp_err_t app_video_stream_init(i2c_master_bus_handle_t i2c_handle)
         app_isp_set_hue(loaded_hue);
     }
 
-    // Allocate canvas buffers
-    for (int i = 0; i < EXAMPLE_CAM_BUF_NUM; i++) {
-        camera_buffer.canvas_buf[i] = heap_caps_aligned_calloc(data_cache_line_size, 1, 
-                                                             BSP_LCD_H_RES * BSP_LCD_V_RES * 2, 
-                                                             MALLOC_CAP_SPIRAM);
-        if (camera_buffer.canvas_buf[i] == NULL) {
-            ESP_LOGE(TAG, "Failed to allocate canvas buffer %d", i);
-            ret = ESP_FAIL;
-            goto cleanup;
-        }
+    // Allocate canvas buffers (preview branch owns its single PSRAM canvas)
+    ret = app_frame_init(EXAMPLE_CAM_BUF_NUM);
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "Failed to init frame pool: 0x%x", ret);
+        goto cleanup;
+    }
+    ret = app_preview_init();
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "Failed to init preview branch: 0x%x", ret);
+        goto cleanup;
     }
 
     // Initialize video capture device
@@ -314,17 +303,10 @@ esp_err_t app_video_stream_init(i2c_master_bus_handle_t i2c_handle)
 cleanup:
     if (!resources_initialized) {
         // Clean up resources in reverse order of initialization
-        for (int i = 0; i < EXAMPLE_CAM_BUF_NUM; i++) {
-            if (camera_buffer.canvas_buf[i] != NULL) {
-                heap_caps_free(camera_buffer.canvas_buf[i]);
-                camera_buffer.canvas_buf[i] = NULL;
-            }
-        }
-        
         if (camera_buffer.video_cam_fd >= 0) {
             app_video_close(camera_buffer.video_cam_fd);
         }
-        
+
         app_video_utils_deinit();
     }
 
@@ -343,8 +325,8 @@ esp_err_t app_video_stream_deinit(void)
         ESP_LOGI(TAG, "Unregistered rotation callback successfully");
     }
     
-    // Reset PPA rotation to default
-    current_ppa_rotation = PPA_SRM_ROTATION_ANGLE_0;
+    // Reset PPA rotation to default (preview branch owns the rotation state)
+    app_preview_set_rotation(PPA_SRM_ROTATION_ANGLE_0);
     
     ESP_LOGI(TAG, "Video stream deinitialized successfully");
     return ESP_OK;
@@ -353,18 +335,25 @@ esp_err_t app_video_stream_deinit(void)
 /* Private function implementations */
 
 /**
- * @brief Process camera video frame
- * 
- * @param camera_buf Camera buffer containing the frame
- * @param camera_buf_index Buffer index
- * @param camera_buf_hes Horizontal resolution
- * @param camera_buf_ves Vertical resolution
- * @param camera_buf_len Buffer length
+ * @brief Frame router (runs in the image_capture task, the mechanical layer)
+ *
+ * Wraps the freshly DQBUF'd frame and routes it to the branches according
+ * to policy. Never blocks (the 20ms pacing delay in submit is the only
+ * exception), never touches pixels. The frame lifecycle is fully managed
+ * here: each receiving branch holds one reference, the LAST releaser
+ * executes the QBUF; frames no branch takes are QBUF'd immediately.
+ *
+ * Policy:
+ *   recording: encode branch every frame + preview branch every 2nd frame
+ *              (PPA off the PSRAM bus half the time), QR disabled
+ *   idle:      preview branch every frame + QR branch while armed
  */
 static bool camera_video_frame_operation(uint8_t *camera_buf, uint8_t camera_buf_index,
                                         uint32_t camera_buf_hes, uint32_t camera_buf_ves,
                                         size_t camera_buf_len, const struct v4l2_buffer *vbuf)
 {
+    (void)camera_buf_index;
+    (void)camera_buf_len;
     int64_t t0 = esp_timer_get_time();
 
     // Camera initialization check
@@ -377,73 +366,50 @@ static bool camera_video_frame_operation(uint8_t *camera_buf, uint8_t camera_buf
         }
     }
 
-    // Use synchronized PPA rotation angle (no need for independent QMA6100 detection)
-    ppa_srm_rotation_angle_t rotation_angle = current_ppa_rotation;
+    app_frame_t *f = app_frame_acquire(vbuf, camera_buf, camera_buf_hes, camera_buf_ves);
+    if (f == NULL) {
+        app_video_qbuf_frame(vbuf);
+        return true;
+    }
 
-    /* While recording, refresh the preview only every 2nd frame: the PPA is
-     * then offline half the time and stops contending with the H264 encoder
-     * DMA for the PSRAM bus (arbitration latency is the fps bottleneck).
-     * The LCD shows a 12.5fps preview, fine for a 240x240 viewfinder. */
     bool recording = camera_state.flags.is_initialized && camera_state.flags.is_take_video &&
                      ui_extra_get_current_page() == UI_PAGE_VIDEO_MODE;
-    static uint32_t s_preview_toggle = 0;
-    bool do_preview = !recording || ((s_preview_toggle++ & 1) == 0);
 
-    int64_t t1 = t0;
-    int64_t t2 = t0;
-    int64_t t3 = t0;
-    if (do_preview) {
-        // Process video frame with rotation compensation
-        esp_err_t ret = app_image_process_video_frame(
-            camera_buf, camera_buf_hes, camera_buf_ves,
-            rotation_angle,
-            camera_buffer.canvas_buf[camera_buf_index],
-            ALIGN_UP(BSP_LCD_H_RES * BSP_LCD_V_RES * 2, data_cache_line_size)
-        );
-        if (ret != ESP_OK) {
-            ESP_LOGE(TAG, "Failed to process frame: 0x%x", ret);
-            return false;
-        }
-        t1 = esp_timer_get_time();   // PPA done
-
-        // Swap RGB565 bytes
-        swap_rgb565_bytes(camera_buffer.canvas_buf[camera_buf_index], BSP_LCD_H_RES * BSP_LCD_V_RES);
-        t2 = esp_timer_get_time();   // swap done
-
-        // Update display (no rotation needed as it's handled in image processing)
-        bsp_display_lock(0);
-        lv_canvas_set_buffer(ui_PanelCanvas, camera_buffer.canvas_buf[camera_buf_index], BSP_LCD_H_RES, BSP_LCD_V_RES, LV_IMG_CF_TRUE_COLOR);
-        lv_refr_now(NULL);
-        bsp_display_unlock();
-        t3 = esp_timer_get_time();   // display done
-    }
-
-    // One-shot QR capture (WiFi config spike): decode the next frame after 'qr'
-    if (app_qr_is_pending()) {
-        app_qr_process_frame(camera_buf, camera_buf_hes, camera_buf_ves);
-    }
-
-    // Handle video request
-    bool frame_transferred = false;
     if (recording) {
-        /* Zero-copy handoff: the encode task reads the camera buffer
-         * directly and returns it via app_video_qbuf_frame() after the
-         * H264 encode + muxer write. Return true so the stream task
-         * skips QBUF. */
-        frame_transferred = app_video_record_submit_frame(camera_buf, camera_buf_hes,
-                                                          camera_buf_ves, vbuf);
-    }
-    int64_t t4 = esp_timer_get_time();   // record done
+        /* Encode branch = recording main path */
+        app_frame_add_ref(f);
+        if (!app_video_record_submit_frame(f)) {
+            app_frame_release(f);   /* queue full: encode reference dropped */
+        }
 
-    /* Per-stage cost of the serialized per-frame chain, every 30th frame.
-     * VERBOSE level: hidden by default, enable with
-     * 'log_level app_video_stream V' */
+        /* Preview branch, every 2nd frame: keeps the PPA off the PSRAM bus
+         * half the time while recording (arbitration latency is the fps
+         * bottleneck). Viewfinder runs at 12.5fps. */
+        static uint32_t s_preview_toggle = 0;
+        if ((s_preview_toggle++ & 1) == 0) {
+            app_frame_add_ref(f);
+            app_preview_push(f);
+        }
+    } else {
+        /* Preview branch = main path when idle */
+        app_frame_add_ref(f);
+        app_preview_push(f);
+
+        /* QR branch: only while armed; recording disables it by policy */
+        if (app_qr_is_armed()) {
+            app_frame_add_ref(f);
+            app_qr_push(f);
+        }
+    }
+
+    if (atomic_load(&f->refs) == 0) {
+        app_frame_discard(f);   /* no branch took it */
+    }
+
     static uint32_t s_timing_cnt = 0;
     if (++s_timing_cnt % 30 == 0) {
-        ESP_LOGV(TAG, "frame timing: ppa=%lld swap=%lld disp=%lld rec=%lld total=%lld ms",
-                 (t1 - t0) / 1000, (t2 - t1) / 1000, (t3 - t2) / 1000,
-                 (t4 - t3) / 1000, (t4 - t0) / 1000);
+        ESP_LOGV(TAG, "route: %lld us", esp_timer_get_time() - t0);
     }
 
-    return frame_transferred;
+    return true;   /* frame lifecycle fully managed by the refcount */
 }

@@ -9,6 +9,7 @@
 #include "esp_err.h"
 #include "linux/videodev2.h"
 #include "esp_video_device.h"
+#include "driver/i2c_master.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -25,7 +26,9 @@ typedef enum {
 } video_fmt_t;
 
 #define EXAMPLE_CAM_DEV_PATH                (ESP_VIDEO_MIPI_CSI_DEVICE_NAME)
-#define EXAMPLE_CAM_BUF_NUM                 (4)
+/* 5 buffers: worst case holds sensor(1) + encode(1) + queue(2) + preview(1)
+ * simultaneously after the branch refactor (was 4) */
+#define EXAMPLE_CAM_BUF_NUM                 (5)
 
 #define APP_VIDEO_FMT                       (APP_VIDEO_FMT_YUV420)
 

@@ -1,7 +1,7 @@
 #ifndef APP_VIDEO_RECORD_H
 #define APP_VIDEO_RECORD_H
 
-#include "linux/videodev2.h"
+#include "app_frame.h"
 
 /**
  * @brief Initialize video recording module
@@ -11,23 +11,18 @@
 esp_err_t app_video_record_init(void);
 
 /**
- * @brief Submit a camera frame for background H264 encoding (zero-copy)
+ * @brief Submit a frame to the encode branch (zero-copy, refcounted)
  *
- * Called from the video stream task. Hands the camera buffer directly to
- * the encode task (no copy) with a snapshot of its v4l2 buffer, so the
- * encode task can return the buffer via app_video_qbuf_frame() after the
- * H264 encode + muxer write. Pacing, FPS statistics and PTS assignment
- * happen here at capture time.
+ * Called from the image_capture router while recording. The router has
+ * already taken the encode reference (app_frame_add_ref). On queue-full
+ * the frame is NOT enqueued and false is returned — the router then
+ * releases the encode reference. Pacing and PTS assignment happen here at
+ * capture time (pts is written into the frame).
  *
- * @param camera_buf Camera buffer containing the image (YUV420 O_UYY_E_VYY)
- * @param width Image width
- * @param height Image height
- * @param vbuf Snapshot of the frame's v4l2 buffer (for deferred QBUF)
- * @return true if the frame ownership was transferred to the encode task
- *         (the caller must then skip QBUF), false otherwise
+ * @param f  Shared frame (encode reference already held by the caller)
+ * @return true if the frame was enqueued to the encode task, false otherwise
  */
-bool app_video_record_submit_frame(uint8_t *camera_buf, uint32_t width, uint32_t height,
-                                   const struct v4l2_buffer *vbuf);
+bool app_video_record_submit_frame(app_frame_t *f);
 
 /**
  * @brief Get the actual recording fps (EMA, integer)

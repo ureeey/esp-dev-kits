@@ -1,5 +1,11 @@
 /*
- * app_qr.h - QR code capture & decode (WiFi config, stage 1 spike)
+ * app_qr.h - QR code decode branch task (WiFi config)
+ *
+ * The image_capture task routes frames here only while QR is armed AND no
+ * recording is running. The qr_decode task converts the newest frame to its
+ * own PSRAM RGB565 buffer (~30ms PPA), releases the camera frame immediately
+ * and then runs quirc offline on its own buffer — the camera buffer pool is
+ * never held for the (slow) decode itself.
  */
 
 #pragma once
@@ -7,28 +13,29 @@
 #include <stdint.h>
 #include <stdbool.h>
 
+#include "app_frame.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
 
 /**
- * @brief Arm a one-shot QR decode on the next camera frame
+ * @brief Arm QR decode (console 'qr' command); lazily creates the task
  */
 void app_qr_trigger_once(void);
 
 /**
- * @brief Whether a QR decode is armed
+ * @brief Whether QR decode is armed (router checks this when not recording)
  */
-bool app_qr_is_pending(void);
+bool app_qr_is_armed(void);
 
 /**
- * @brief Decode the QR code(s) in one camera frame (YUV420 O_UYY_E_VYY)
+ * @brief Route one frame to the QR branch (latest-frame-wins slot)
  *
- * PPA converts the frame to a 768x432 RGB565 PSRAM buffer; the green channel
- * feeds quirc. Results are printed to the serial console. Called from the
- * camera stream task on the next frame after app_qr_trigger_once().
+ * The caller must have taken the QR reference (app_frame_add_ref) before
+ * pushing. Displaced slot frames are released here.
  */
-void app_qr_process_frame(uint8_t *yuv_buf, uint32_t w, uint32_t h);
+void app_qr_push(app_frame_t *f);
 
 #ifdef __cplusplus
 }

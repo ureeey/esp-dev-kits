@@ -84,5 +84,11 @@ void app_main(void)
     // 'wifi' console command) — see app_wifi_init(). This keeps SDIO off
     // the shared SDMMC controller during boot-time SD card enumeration.
 
+    /* Log policy: max level is VERBOSE (so V logs exist for on-demand
+     * debugging), but EVERY tag defaults to INFO at runtime. Components that
+     * raised their own tags during boot (e.g. esp_video's ISP) are swept
+     * back down here. */
+    esp_log_level_set("*", ESP_LOG_INFO);
+
     ESP_LOGI(TAG, "Application initialization completed");
 }

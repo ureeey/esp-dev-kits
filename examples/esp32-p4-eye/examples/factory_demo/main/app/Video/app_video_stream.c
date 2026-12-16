@@ -231,6 +231,11 @@ esp_err_t app_video_stream_init(i2c_master_bus_handle_t i2c_handle)
         goto cleanup;
     }
 
+    /* esp_video force-sets the "ISP" tag to DEBUG at pipeline init. With
+     * CONFIG_LOG_MAXIMUM_LEVEL=VERBOSE its per-frame AE/AWB/histogram dump
+     * then compiles in and floods the console at 25Hz — pin it back down. */
+    esp_log_level_set("ISP", ESP_LOG_WARN);
+
     // Load camera settings
     ret = app_storage_load_camera_settings(&loaded_contrast, &loaded_saturation, 
                                           &loaded_brightness, &loaded_hue);

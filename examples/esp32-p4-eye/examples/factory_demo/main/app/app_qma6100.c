@@ -58,6 +58,7 @@
 #include <stdbool.h>
 #include "esp_system.h"
 #include "esp_log.h"
+#include "esp_heap_caps.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "bsp/esp-bsp.h"
@@ -102,6 +103,8 @@ static uint32_t monitoring_sample_rate_ms = 100;  // Default 100ms sample rate
 
 // Display rotation task management
 static TaskHandle_t display_rotation_task_handle = NULL;
+static StackType_t *display_rotation_stack = NULL;   /* PSRAM static stack */
+static StaticTask_t display_rotation_tcb;
 static bool display_rotation_active = false;
 
 // Latest IMU data cache for real-time access
@@ -811,17 +814,27 @@ esp_err_t app_qma6100_start_display_rotation(void)
 
     display_rotation_active = true;
 
-    // Create display rotation task with appropriate configuration
-    BaseType_t result = xTaskCreate(
+    // Create display rotation task with a PSRAM static stack (on-chip
+    // SRAM is budgeted; deinit is never called in this app, so the task
+    // is created once at boot and never recreated)
+    display_rotation_stack = heap_caps_malloc(4096,
+                                              MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (display_rotation_stack == NULL) {
+        display_rotation_active = false;
+        ESP_LOGE(TAG, "No PSRAM for display rotation task stack");
+        return ESP_ERR_NO_MEM;
+    }
+    display_rotation_task_handle = xTaskCreateStatic(
                             qma6100_display_rotation_task,
                             "display_rotation",
-                            4096,   // Stack size in bytes
-                            NULL,   // Task parameters
-                            5,      // Task priority
-                            &display_rotation_task_handle
+                            4096 / sizeof(StackType_t),
+                            NULL,
+                            5,
+                            display_rotation_stack,
+                            &display_rotation_tcb
                         );
 
-    if (result != pdPASS) {
+    if (display_rotation_task_handle == NULL) {
         display_rotation_active = false;
         ESP_LOGE(TAG, "Failed to create display rotation task");
         return ESP_ERR_NO_MEM;

@@ -36,6 +36,10 @@ static const char *TAG = "app_wifi";
 #define APP_WIFI_NVS_PASS         "pass"
 #define APP_WIFI_CONN_TIMEOUT_MS  15000
 #define APP_WIFI_RETRY_MS         5000
+/* Boot auto-connect delay: the SDIO link shares the SDMMC controller with
+ * the SD card slot — start WiFi only after boot-time SD enumeration has
+ * settled (the SD check task mounts right after boot). */
+#define APP_WIFI_BOOT_DELAY_MS    10000
 
 #define WIFI_EVT_GOT_IP            BIT0
 #define WIFI_EVT_DISCONNECT        BIT1
@@ -43,6 +47,8 @@ static const char *TAG = "app_wifi";
 static bool s_wifi_started = false;
 static bool s_connected = false;
 static char s_ip[16];
+static char s_ssid[33];   /* last connected SSID, for the UI status chip */
+static portMUX_TYPE s_ssid_lock = portMUX_INITIALIZER_UNLOCKED;
 static EventGroupHandle_t s_wifi_evt = NULL;
 static esp_timer_handle_t s_retry_timer = NULL;
 
@@ -104,6 +110,10 @@ static void wifi_set_config_and_connect(const char *ssid, const char *pass)
     strlcpy((char *)cfg.sta.ssid, ssid, sizeof(cfg.sta.ssid));
     strlcpy((char *)cfg.sta.password, pass, sizeof(cfg.sta.password));
     if (esp_wifi_set_config(WIFI_IF_STA, &cfg) == ESP_OK) {
+        /* The SSID the chip will show once the connection lands */
+        portENTER_CRITICAL(&s_ssid_lock);
+        strlcpy(s_ssid, ssid, sizeof(s_ssid));
+        portEXIT_CRITICAL(&s_ssid_lock);
         esp_wifi_connect();
     }
 }
@@ -140,6 +150,9 @@ static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, voi
             wifi_event_sta_disconnected_t *d = (wifi_event_sta_disconnected_t *)data;
             s_connected = false;
             s_ip[0] = '\0';
+            portENTER_CRITICAL(&s_ssid_lock);
+            s_ssid[0] = '\0';
+            portEXIT_CRITICAL(&s_ssid_lock);
             xEventGroupSetBits(s_wifi_evt, WIFI_EVT_DISCONNECT);
             ESP_LOGW(TAG, "Disconnected, reason=%d", d->reason);
             /* Retry every 5 s while credentials exist; 'wifi forget' stops it */
@@ -229,6 +242,52 @@ esp_err_t app_wifi_init(void)
     return ESP_OK;
 }
 
+/*--------------- boot auto-connect ---------------*/
+
+/* One-shot worker: delay past boot SD enumeration, then connect if NVS
+ * holds credentials. PSRAM stack (on-chip SRAM is tight after boot);
+ * the task deletes itself afterwards, the static stack stays allocated. */
+static StackType_t *s_boot_stack = NULL;
+static StaticTask_t s_boot_tcb;
+
+static void wifi_boot_task(void *arg)
+{
+    vTaskDelay(pdMS_TO_TICKS(APP_WIFI_BOOT_DELAY_MS));
+
+    char ssid[33] = {0};
+    char pass[65] = {0};
+    if (wifi_nvs_load(ssid, sizeof(ssid), pass, sizeof(pass)) != ESP_OK || ssid[0] == '\0') {
+        ESP_LOGI(TAG, "No stored credentials — WiFi stays lazy");
+        vTaskDelete(NULL);
+        return;
+    }
+
+    ESP_LOGI(TAG, "Stored credentials found — connecting at boot");
+    esp_err_t ret = app_wifi_init();
+    if (ret != ESP_OK) {
+        ESP_LOGW(TAG, "Boot WiFi bring-up failed: %s", esp_err_to_name(ret));
+    }
+    /* STA_START auto-connects with the stored credentials */
+
+    vTaskDelete(NULL);
+}
+
+void app_wifi_boot_autoconnect(void)
+{
+    s_boot_stack = heap_caps_malloc(4 * 1024,
+                                    MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (s_boot_stack == NULL) {
+        ESP_LOGE(TAG, "No PSRAM for boot autoconnect task");
+        return;
+    }
+    TaskHandle_t t = xTaskCreateStatic(wifi_boot_task, "wifi_boot",
+                                       4 * 1024 / sizeof(StackType_t),
+                                       NULL, 5, s_boot_stack, &s_boot_tcb);
+    if (t == NULL) {
+        ESP_LOGE(TAG, "Boot autoconnect task create failed");
+    }
+}
+
 esp_err_t app_wifi_connect(const char *ssid, const char *pass)
 {
     esp_err_t ret = app_wifi_init();
@@ -288,6 +347,13 @@ bool app_wifi_is_connected(void)
 void app_wifi_get_ip(char *buf, size_t len)
 {
     snprintf(buf, len, "%s", (s_ip[0] != '\0') ? s_ip : "-");
+}
+
+void app_wifi_get_ssid(char *buf, size_t len)
+{
+    portENTER_CRITICAL(&s_ssid_lock);
+    strlcpy(buf, s_ssid, len);
+    portEXIT_CRITICAL(&s_ssid_lock);
 }
 
 #define APP_WIFI_MAX_AP  10

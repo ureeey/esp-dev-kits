@@ -22,6 +22,16 @@ extern "C" {
 esp_err_t app_wifi_init(void);
 
 /**
+ * @brief Boot-time auto-connect (call once from app_main, after storage)
+ *
+ * A worker waits 10 s (letting boot-time SD card enumeration finish on
+ * the shared SDMMC controller), then — only if NVS holds stored
+ * credentials — brings up the lazy esp-hosted link. STA_START then
+ * auto-connects. No stored credentials = WiFi stays fully lazy.
+ */
+void app_wifi_boot_autoconnect(void);
+
+/**
  * @brief Scan for nearby WiFi APs and print the list to stdout
  *
  * @return 0 on success, non-zero on failure
@@ -70,6 +80,15 @@ bool app_wifi_is_connected(void);
  * @brief Copy the current STA IP address to buf ("-" if not connected)
  */
 void app_wifi_get_ip(char *buf, size_t len);
+
+/**
+ * @brief Copy the last connected SSID to buf ("" if never connected /
+ *        currently disconnected)
+ *
+ * Filled when a connection is started (console / QR / auto-connect) and
+ * cleared on disconnect — used by the main page WiFi status chip.
+ */
+void app_wifi_get_ssid(char *buf, size_t len);
 
 #ifdef __cplusplus
 }

@@ -33,6 +33,7 @@
 #include "app_isp.h"
 #include "app_wifi.h"
 #include "app_ble.h"
+#include "app_qr.h"
 
 #include "esp_app_desc.h"
 
@@ -91,7 +92,23 @@ static TaskHandle_t ble_scan_task_handle = NULL;
 static StackType_t *ble_scan_stack = NULL;    // PSRAM, allocated once
 static StaticTask_t ble_scan_tcb;
 
-static lv_obj_t *placeholder_label = NULL;    // ALL-IN-ONE / TEMP / WEIGHT
+static lv_obj_t *placeholder_label = NULL;    // RECIPE / TEMP / WEIGHT
+
+/* Main page WiFi status chip (bottom center): symbol icon + SSID text.
+ * Same black icon in both states; not-connected adds a diagonal slash. */
+static lv_obj_t *wifi_status_cont = NULL;
+static lv_obj_t *wifi_status_icon = NULL;
+static lv_obj_t *wifi_status_slash = NULL;
+static lv_obj_t *wifi_status_name = NULL;
+
+/* Defined in the Page Management section; the 1 Hz timer above uses them */
+static void ui_extra_create_wifi_status(void);
+static void ui_extra_update_wifi_status(void);
+
+/* Set WIFI page (QR): status chip over the live preview. The text is set
+ * from the app_qr result callback (qr task context, under bsp_display_lock). */
+static lv_obj_t *qr_status_label = NULL;
+static char qr_status_buf[96];
 
 /* Main page uptime clock (HH:MM:SS since boot, top center).
  * One fixed-width cell per character: montserrat is proportional ("1" is
@@ -212,6 +229,7 @@ static void ui_extra_clock_timer_cb(lv_timer_t *timer)
     }
 
     ui_extra_update_video_info_label();
+    ui_extra_update_wifi_status();
 }
 
 static const char *wifi_level_str(int rssi)
@@ -224,7 +242,6 @@ static const char *wifi_level_str(int rssi)
     }
     return "Low";
 }
-static lv_obj_t *info_label = NULL;
 static lv_obj_t *selected_btn = NULL;
 static lv_coord_t btn_width = 0;
 static lv_coord_t btn_height = 0;
@@ -263,7 +280,8 @@ typedef struct {
 } PageMapping;
 
 static const PageMapping page_map[] = {
-    {"ALL-IN-ONE", UI_PAGE_ALL_IN_ONE},
+    {"Set WIFI", UI_PAGE_WIFI_QR},
+    {"RECIPE", UI_PAGE_ALL_IN_ONE},
     {"VIDEO MODE", UI_PAGE_VIDEO_MODE},
     {"TEMP", UI_PAGE_TEMP},
     {"WEIGHT", UI_PAGE_WEIGHT},
@@ -285,6 +303,7 @@ static void ui_extra_redirect_to_usb_disk_page(void);
 static void ui_extra_redirect_to_settings_page(void);
 static void ui_extra_redirect_to_version_page(void);
 static void ui_extra_redirect_to_wifi_page(void);
+static void ui_extra_redirect_to_wifi_qr_page(void);
 static void ui_extra_redirect_to_ble_page(void);
 static void ui_extra_clear_popup_window(void);
 
@@ -629,7 +648,7 @@ static lv_obj_t * create_word_button(lv_obj_t *parent, const char *btn_text) {
 
     lv_obj_t * label = lv_label_create(btn);
     lv_label_set_text(label, btn_text);
-    lv_obj_set_style_text_font(label, &lv_font_montserrat_20, 0);
+    lv_obj_set_style_text_font(label, &lv_font_montserrat_24, 0);
     lv_obj_set_style_text_color(label, lv_color_hex(0x000000), 0);
     lv_obj_align(label, LV_ALIGN_CENTER, 0, 0);
     lv_obj_add_flag(label, LV_OBJ_FLAG_FLOATING);
@@ -762,34 +781,6 @@ static void scroll_end_event_cb(lv_event_t * e)
         const char* btn_text = lv_obj_get_user_data(selected_btn);
         if (btn_text) {
             ESP_LOGD(TAG, "selected: %s", btn_text);
-
-            if (info_label) {
-                lv_label_set_text(info_label, btn_text);
-
-                if(current_page == UI_PAGE_MAIN) {
-                    lv_obj_clear_flag(info_label, LV_OBJ_FLAG_HIDDEN);
-                }
-
-                if(strcmp(btn_text, "ALL-IN-ONE") == 0) {
-                    lv_obj_align(info_label, LV_ALIGN_CENTER, -9, 45);
-                } else if(strcmp(btn_text, "VIDEO MODE") == 0) {
-                    lv_obj_align(info_label, LV_ALIGN_CENTER, -9, 45);
-                } else if(strcmp(btn_text, "TEMP") == 0) {
-                    lv_obj_align(info_label, LV_ALIGN_CENTER, -9, 55);
-                } else if(strcmp(btn_text, "WEIGHT") == 0) {
-                    lv_obj_align(info_label, LV_ALIGN_CENTER, -9, 55);
-                } else if(strcmp(btn_text, "USB DISK") == 0) {
-                    lv_obj_align(info_label, LV_ALIGN_CENTER, -7, 60);
-                } else if(strcmp(btn_text, "SETTINGS") == 0) {
-                    lv_obj_align(info_label, LV_ALIGN_CENTER, -9, 60);
-                } else if(strcmp(btn_text, "VERSION") == 0) {
-                    lv_obj_align(info_label, LV_ALIGN_CENTER, -9, 60);
-                } else if(strcmp(btn_text, "WIFI") == 0) {
-                    lv_obj_align(info_label, LV_ALIGN_CENTER, -9, 60);
-                } else if(strcmp(btn_text, "BLE") == 0) {
-                    lv_obj_align(info_label, LV_ALIGN_CENTER, -9, 60);
-                }
-            }
         }
 
         // Reset the styles of all children
@@ -903,27 +894,22 @@ static void lv_scroll_create(void)
     lv_obj_set_style_bg_opa(scroll_cont, LV_OPA_TRANSP, 0);
     lv_obj_set_style_border_opa(scroll_cont, LV_OPA_TRANSP, 0);
 
-    info_label = lv_label_create(ui_PanelCanvas);
-    lv_obj_set_style_text_font(info_label, &lv_font_montserrat_16, 0);
-    lv_obj_set_style_text_color(info_label, lv_color_hex(0x2E8B57), 0);   // eye-friendly green
-    lv_obj_align(info_label, LV_ALIGN_CENTER, 3, 50);
-    lv_label_set_text(info_label, "");  
-
     const char* btn_texts[] = {
-        "ALL-IN-ONE", "VIDEO MODE", "TEMP", "WEIGHT",
+        "Set WIFI", "RECIPE", "VIDEO MODE", "TEMP", "WEIGHT",
         "USB DISK", "SETTINGS", "VERSION", "WIFI", "BLE"
     };
 
     // Define the image source for each button (NULL = symbol button)
     const void* img_srcs[] = {
-        NULL, &ui_img_video_big_png, NULL, NULL,
+        NULL, NULL, &ui_img_video_big_png, NULL, NULL,
         &ui_img_usb_big_png, &ui_img_settings_big_png, NULL, NULL, NULL
     };
 
     // LVGL built-in symbols for symbol buttons (index matches img_srcs);
     // NULL for both img and symbol = word-only button (larger text)
     const char* btn_symbols[] = {
-        NULL,                 // ALL-IN-ONE (word button)
+        NULL,                 // Set WIFI (word button)
+        NULL,                 // RECIPE (word button)
         NULL,                 // VIDEO MODE
         NULL,                 // TEMP (word button)
         NULL,                 // WEIGHT (word button)
@@ -965,11 +951,6 @@ static void lv_scroll_create(void)
     lv_event_send(scroll_cont, LV_EVENT_SCROLL, NULL);
     lv_obj_scroll_to_view(lv_obj_get_child(scroll_cont, 0), LV_ANIM_OFF);
 
-    const char* initial_text = lv_obj_get_user_data(lv_obj_get_child(scroll_cont, 0));
-    if (initial_text) {
-        lv_label_set_text(info_label, initial_text);
-    }
-
     /* Keep the gray backdrop under every overlay (popups, masks, arrows) */
     lv_obj_move_background(main_bg);
 }
@@ -977,6 +958,108 @@ static void lv_scroll_create(void)
 /*-------------------------------------------------*/
 /* Page Management Functions                       */
 /*-------------------------------------------------*/
+
+/**
+ * @brief Make an SSID displayable in the status chip
+ *
+ * Max 10 characters. Bytes that are not printable ASCII (e.g. UTF-8
+ * multibyte sequences) become '*'. SSIDs longer than 10 chars are
+ * truncated to the first 8 and the last two slots become "..".
+ */
+static void ui_extra_sanitize_ssid(const char *ssid, char *out, size_t out_len)
+{
+    size_t raw = strlen(ssid);
+    size_t keep = (raw > 10) ? 8 : raw;
+    size_t n = 0;
+
+    for (size_t i = 0; i < keep && n + 1 < out_len; i++) {
+        unsigned char c = (unsigned char)ssid[i];
+        out[n++] = (c >= 0x20 && c <= 0x7E) ? (char)c : '*';
+    }
+    if (raw > 10 && n + 2 < out_len) {
+        out[n++] = '.';
+        out[n++] = '.';
+    }
+    out[n] = '\0';
+}
+
+/**
+ * @brief Create the main page WiFi status chip (bottom center, lazy)
+ */
+static void ui_extra_create_wifi_status(void)
+{
+    if (wifi_status_cont != NULL) {
+        return;
+    }
+
+    wifi_status_cont = lv_obj_create(ui_PanelCanvas);
+    lv_obj_set_style_bg_color(wifi_status_cont, lv_color_hex(0xFFFFFF), 0);
+    lv_obj_set_style_bg_opa(wifi_status_cont, LV_OPA_80, 0);
+    lv_obj_set_style_radius(wifi_status_cont, 8, 0);
+    lv_obj_set_style_border_width(wifi_status_cont, 0, 0);
+    lv_obj_set_style_pad_all(wifi_status_cont, 6, 0);
+    lv_obj_set_style_pad_column(wifi_status_cont, 4, 0);
+    lv_obj_set_flex_flow(wifi_status_cont, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(wifi_status_cont, LV_FLEX_ALIGN_CENTER,
+                          LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_size(wifi_status_cont, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
+    lv_obj_align(wifi_status_cont, LV_ALIGN_BOTTOM_MID, 0, -4);
+
+    wifi_status_icon = lv_label_create(wifi_status_cont);
+    lv_obj_set_style_text_font(wifi_status_icon, &lv_font_montserrat_20, 0);
+    lv_obj_set_style_text_color(wifi_status_icon, lv_color_hex(0x000000), 0);
+    lv_label_set_text(wifi_status_icon, LV_SYMBOL_WIFI);
+    lv_obj_update_layout(wifi_status_icon);
+
+    /* Diagonal slash over the icon = not connected. Floating keeps it out
+     * of the flex row; aligned over the icon's glyph box. */
+    wifi_status_slash = lv_line_create(wifi_status_cont);
+    lv_obj_add_flag(wifi_status_slash, LV_OBJ_FLAG_FLOATING);
+    lv_obj_set_style_line_color(wifi_status_slash, lv_color_hex(0x000000), 0);
+    lv_obj_set_style_line_width(wifi_status_slash, 2, 0);
+    static lv_point_t slash_pts[2];
+    slash_pts[0].x = 0;
+    slash_pts[0].y = lv_obj_get_height(wifi_status_icon) - 1;
+    slash_pts[1].x = lv_obj_get_width(wifi_status_icon) - 1;
+    slash_pts[1].y = 0;
+    lv_line_set_points(wifi_status_slash, slash_pts, 2);
+    lv_obj_set_size(wifi_status_slash, lv_obj_get_width(wifi_status_icon),
+                    lv_obj_get_height(wifi_status_icon));
+    lv_obj_align_to(wifi_status_slash, wifi_status_icon, LV_ALIGN_CENTER, 0, 0);
+    lv_obj_add_flag(wifi_status_slash, LV_OBJ_FLAG_HIDDEN);
+
+    wifi_status_name = lv_label_create(wifi_status_cont);
+    lv_obj_set_style_text_font(wifi_status_name, &lv_font_montserrat_20, 0);
+    lv_obj_set_style_text_color(wifi_status_name, lv_color_hex(0x000000), 0);
+    lv_label_set_text(wifi_status_name, "");
+}
+
+/**
+ * @brief Refresh the main page WiFi status chip (icon color + SSID)
+ *
+ * Runs on the 1 Hz UI timer; on non-main pages the chip is hidden so the
+ * updates are free no-ops.
+ */
+static void ui_extra_update_wifi_status(void)
+{
+    if (wifi_status_cont == NULL) {
+        return;
+    }
+
+    if (!app_wifi_is_connected()) {
+        /* Icon stays black in both states — the slash is the signal */
+        lv_obj_clear_flag(wifi_status_slash, LV_OBJ_FLAG_HIDDEN);
+        lv_label_set_text(wifi_status_name, "");
+        return;
+    }
+
+    char ssid[33] = {0};
+    char shown[11] = {0};
+    app_wifi_get_ssid(ssid, sizeof(ssid));
+    ui_extra_sanitize_ssid(ssid, shown, sizeof(shown));
+    lv_obj_add_flag(wifi_status_slash, LV_OBJ_FLAG_HIDDEN);
+    lv_label_set_text(wifi_status_name, shown);
+}
 
 /**
  * @brief Clear all UI elements from the current page
@@ -1012,7 +1095,6 @@ void ui_extra_clear_page(void)
     lv_obj_add_flag(ui_PanelSettingsMenu, LV_OBJ_FLAG_HIDDEN);
     lv_obj_add_flag(ui_PanelCanvasPopupAICamera, LV_OBJ_FLAG_HIDDEN);
     lv_obj_add_flag(scroll_cont, LV_OBJ_FLAG_HIDDEN);
-    lv_obj_add_flag(info_label, LV_OBJ_FLAG_HIDDEN);
 
     // Hide the main menu backdrop (shown again by redirect_to_main_page)
     if (main_bg != NULL) {
@@ -1047,6 +1129,16 @@ void ui_extra_clear_page(void)
         lv_obj_add_flag(wifi_level_label, LV_OBJ_FLAG_HIDDEN);
     }
 
+    // Hide Set WIFI page status chip if it exists
+    if (qr_status_label != NULL) {
+        lv_obj_add_flag(qr_status_label, LV_OBJ_FLAG_HIDDEN);
+    }
+
+    // Hide the main page WiFi status chip if it exists
+    if (wifi_status_cont != NULL) {
+        lv_obj_add_flag(wifi_status_cont, LV_OBJ_FLAG_HIDDEN);
+    }
+
     // Hide BLE page label if it exists
     if (ble_page_label != NULL) {
         lv_obj_add_flag(ble_page_label, LV_OBJ_FLAG_HIDDEN);
@@ -1076,7 +1168,6 @@ static void ui_extra_redirect_to_main_page(void)
     ui_extra_clear_page();
 
     lv_obj_clear_flag(scroll_cont, LV_OBJ_FLAG_HIDDEN);
-    lv_obj_clear_flag(info_label, LV_OBJ_FLAG_HIDDEN);
     lv_obj_clear_flag(ui_ImageCanvasSelect, LV_OBJ_FLAG_HIDDEN);
     lv_obj_clear_flag(ui_ImageCanvasUp, LV_OBJ_FLAG_HIDDEN);
     lv_obj_clear_flag(ui_ImageCanvasDown, LV_OBJ_FLAG_HIDDEN);
@@ -1088,12 +1179,17 @@ static void ui_extra_redirect_to_main_page(void)
         lv_obj_clear_flag(clock_cont, LV_OBJ_FLAG_HIDDEN);
     }
 
+    /* WiFi status chip (bottom center): icon + connected SSID */
+    ui_extra_create_wifi_status();
+    lv_obj_clear_flag(wifi_status_cont, LV_OBJ_FLAG_HIDDEN);
+    ui_extra_update_wifi_status();
+
     _ui_screen_change(&ui_ScreenCamera, LV_SCR_LOAD_ANIM_NONE, 0, 0, ui_ScreenCamera_screen_init);
 }
 
 /**
  * @brief Show the shared "coming soon" placeholder page
- *        (ALL-IN-ONE / TEMP / WEIGHT are reserved features)
+ *        (RECIPE / TEMP / WEIGHT are reserved features)
  * @param title Page title
  */
 static void ui_extra_show_placeholder_page(const char *title)
@@ -1122,12 +1218,12 @@ static void ui_extra_show_placeholder_page(const char *title)
 }
 
 /**
- * @brief Redirect to ALL-IN-ONE page (reserved)
+ * @brief Redirect to RECIPE page (reserved)
  */
 static void ui_extra_redirect_to_all_in_one_page(void)
 {
     current_page = UI_PAGE_ALL_IN_ONE;
-    ui_extra_show_placeholder_page("ALL-IN-ONE");
+    ui_extra_show_placeholder_page("RECIPE");
 }
 
 /**
@@ -1465,6 +1561,90 @@ static void ui_extra_redirect_to_wifi_page(void)
 }
 
 /**
+ * @brief app_qr result callback for the Set WIFI page (qr task context)
+ *
+ * Updates the status chip under bsp_display_lock — LVGL calls from a
+ * non-LVGL task must hold the port lock (same pattern as wifi_scan_task).
+ */
+static void ui_extra_qr_result_cb(app_qr_event_t evt, const char *detail, void *ctx)
+{
+    /* Defensive: events can only be in flight while armed on a camera
+     * page, and leaving the page unregisters the callback first — but a
+     * connect may still be running inside app_wifi_connect() when the
+     * user presses MENU, and that completion event dies with the
+     * unregister. Re-check anyway. */
+    if (current_page != UI_PAGE_WIFI_QR) {
+        return;
+    }
+
+    const char *text = NULL;
+    switch (evt) {
+        case APP_QR_EVT_CONNECTING:
+            snprintf(qr_status_buf, sizeof(qr_status_buf),
+                     "Connecting to\n\"%s\"...", detail);
+            text = qr_status_buf;
+            break;
+        case APP_QR_EVT_CONNECTED:
+            snprintf(qr_status_buf, sizeof(qr_status_buf),
+                     "Connected!\nIP: %s\nSaved to NVS\nMENU: back", detail);
+            text = qr_status_buf;
+            break;
+        case APP_QR_EVT_FAILED:
+            snprintf(qr_status_buf, sizeof(qr_status_buf),
+                     "Connect failed: %s\nENCODER: retry\nMENU: back", detail);
+            text = qr_status_buf;
+            break;
+        default:
+            break;   /* SCANNING / FOUND: the static "Scanning..." chip stays */
+    }
+    if (text == NULL) {
+        return;
+    }
+
+    bsp_display_lock(0);
+    lv_label_set_text(qr_status_label, text);
+    bsp_display_unlock();
+}
+
+/**
+ * @brief Redirect to Set WIFI page (QR WiFi config via camera)
+ *
+ * The preview branch routes frames here automatically (camera page), so
+ * the viewfinder runs at full rate; arming QR adds the decode branch.
+ */
+static void ui_extra_redirect_to_wifi_qr_page(void)
+{
+    current_page = UI_PAGE_WIFI_QR;
+
+    ui_extra_clear_page();
+
+    if (qr_status_label == NULL) {
+        qr_status_label = lv_label_create(ui_ScreenCamera);
+        lv_obj_set_style_text_font(qr_status_label, &lv_font_montserrat_16, 0);
+        lv_obj_set_style_text_color(qr_status_label, lv_color_hex(0x000000), 0);
+        lv_obj_set_style_bg_color(qr_status_label, lv_color_hex(0xFFFFFF), 0);
+        lv_obj_set_style_bg_opa(qr_status_label, LV_OPA_80, 0);
+        lv_obj_set_style_pad_all(qr_status_label, 10, 0);
+        lv_obj_set_style_radius(qr_status_label, 8, 0);
+        lv_obj_set_width(qr_status_label, 230);
+        lv_label_set_long_mode(qr_status_label, LV_LABEL_LONG_WRAP);
+        lv_obj_align(qr_status_label, LV_ALIGN_BOTTOM_MID, 0, -6);
+    }
+
+    lv_label_set_text(qr_status_label,
+                      "Scanning...\nShow the WiFi QR code\nMENU: back");
+    lv_obj_clear_flag(qr_status_label, LV_OBJ_FLAG_HIDDEN);
+
+    /* Own the QR callback, then arm. The router only routes frames to
+     * the QR branch while armed AND on a camera page — both hold here. */
+    app_qr_set_result_cb(ui_extra_qr_result_cb, NULL);
+    if (!app_qr_trigger_once()) {
+        lv_label_set_text(qr_status_label,
+                          "Scan start failed\n(see serial log)\nMENU: back");
+    }
+}
+
+/**
  * @brief Render the BLE scan page content (current selection page)
  */
 static void ui_extra_render_ble_page(void)
@@ -1594,9 +1774,17 @@ static void ui_extra_redirect_to_ble_page(void)
  */
 void ui_extra_goto_page(ui_page_t page)
 {
+    /* Leaving the Set WIFI page: stop QR and drop the UI callback first,
+     * so no late event (e.g. a connect finishing inside the qr task after
+     * the user pressed MENU) touches the UI. */
+    if (current_page == UI_PAGE_WIFI_QR && page != UI_PAGE_WIFI_QR) {
+        app_qr_disarm();
+        app_qr_set_result_cb(NULL, NULL);
+    }
+
     // Save the current page
     current_page = page;
-    
+
     // Redirect to the page
     switch(page) {
         case UI_PAGE_MAIN:
@@ -1626,6 +1814,9 @@ void ui_extra_goto_page(ui_page_t page)
         case UI_PAGE_WIFI:
             ui_extra_redirect_to_wifi_page();
             break;
+        case UI_PAGE_WIFI_QR:
+            ui_extra_redirect_to_wifi_qr_page();
+            break;
         case UI_PAGE_BLE:
             ui_extra_redirect_to_ble_page();
             break;
@@ -1642,6 +1833,12 @@ void ui_extra_goto_page(ui_page_t page)
 ui_page_t ui_extra_get_current_page(void)
 {
     return current_page;
+}
+
+bool ui_extra_page_shows_camera(void)
+{
+    return (current_page == UI_PAGE_VIDEO_MODE ||
+            current_page == UI_PAGE_WIFI_QR);
 }
 
 /**
@@ -1816,9 +2013,8 @@ void ui_extra_btn_up(void)
         case UI_PAGE_MAIN:
             lv_obj_scroll_by(scroll_cont, 0, 40, LV_ANIM_ON);
             lv_event_send(scroll_cont, LV_EVENT_SCROLL, NULL);
-            lv_obj_add_flag(info_label, LV_OBJ_FLAG_HIDDEN);
             break;
-            
+
         case UI_PAGE_WIFI:
             if (wifi_page_index > 0) {
                 wifi_page_index--;
@@ -1873,9 +2069,8 @@ void ui_extra_btn_down(void)
         case UI_PAGE_MAIN:
             lv_obj_scroll_by(scroll_cont, 0, -40, LV_ANIM_ON);
             lv_event_send(scroll_cont, LV_EVENT_SCROLL, NULL);
-            lv_obj_add_flag(info_label, LV_OBJ_FLAG_HIDDEN);
             break;
-            
+
         case UI_PAGE_WIFI:
             if ((wifi_page_index + 1) * WIFI_AP_PER_PAGE < wifi_ap_count) {
                 wifi_page_index++;
@@ -2096,8 +2291,8 @@ void ui_extra_btn_menu(void)
                 app_video_stream_stop_take_video();
 
                 lv_obj_add_flag(ui_ImageRedDot, LV_OBJ_FLAG_HIDDEN);
-                lv_obj_clear_flag(ui_LabelRedDotTime, LV_OBJ_FLAG_HIDDEN);
-                
+                lv_obj_add_flag(ui_LabelRedDotTime, LV_OBJ_FLAG_HIDDEN);
+
                 // Stop the video recording and pause the timer
                 is_video_recording = false;
                 if (lv_video_timer) {
@@ -2144,6 +2339,10 @@ void ui_extra_btn_encoder(void)
             ui_extra_redirect_to_wifi_page();   // encoder press = re-scan
             return;
         }
+        if (current_page == UI_PAGE_WIFI_QR) {
+            ui_extra_redirect_to_wifi_qr_page();   // encoder press = re-scan
+            return;
+        }
         if (current_page == UI_PAGE_BLE) {
             if (ble_dev_count > 0) {
                 app_ble_connect(ble_sel_index);   // press = connect selected
@@ -2180,6 +2379,9 @@ void ui_extra_btn_encoder(void)
         case UI_PAGE_WIFI:
             ui_extra_redirect_to_wifi_page();   // encoder press = re-scan
             break;
+        case UI_PAGE_WIFI_QR:
+            ui_extra_redirect_to_wifi_qr_page();   // encoder press = re-scan
+            break;
         case UI_PAGE_BLE:
             if (ble_dev_count > 0) {
                 app_ble_connect(ble_sel_index);   // press = connect selected
@@ -2201,7 +2403,13 @@ void ui_extra_btn_encoder(void)
                     ui_extra_popup_camera_sd_space_warning_end();
                 }
 
-                app_video_stream_take_video();
+                esp_err_t rec_ret = app_video_stream_take_video();
+                if (rec_ret != ESP_OK) {
+                    /* e.g. H264 encoder init out of memory: stay in live
+                     * view, no red dot / timer. The user can retry. */
+                    ESP_LOGE(TAG, "Recording start failed: %s", esp_err_to_name(rec_ret));
+                    return;
+                }
 
                 lv_obj_clear_flag(ui_ImageRedDot, LV_OBJ_FLAG_HIDDEN);
                 lv_obj_clear_flag(ui_LabelRedDotTime, LV_OBJ_FLAG_HIDDEN);

@@ -134,6 +134,8 @@ static size_t rx_buffer_size = 0;
 static esp_h264_enc_handle_t s_h264_enc = NULL;
 static uint8_t *s_h264_out_buf = NULL;
 static uint32_t s_h264_out_size = 0;
+static bool s_h264_open = false;   /* core open state across recordings */
+static bool s_boot_reserved = false;
 static uint8_t s_spec_buf[512];   /* startcode+SPS+startcode+PPS for the muxer */
 static uint32_t jpg_size = 0;
 static int64_t s_last_encode_us = 0;   /* encode-side fps EMA timestamp */
@@ -142,7 +144,11 @@ static int64_t s_last_encode_us = 0;   /* encode-side fps EMA timestamp */
  * frame to the encode branch; this task encodes + muxes and releases its
  * reference (the last releaser executes the QBUF). */
 #define ENCODE_QUEUE_DEPTH      3
-#define ENCODE_TASK_STACK_SIZE  (8 * 1024)
+/* 12KB: the encode path (esp_h264_enc_process + prebuilt muxer lib) is the
+ * deepest stack in the app and its peak is scene-dependent — 8KB left no
+ * margin (a canary hit at stop exposed a teardown race; see stop_recording).
+ * PSRAM stack, so the extra 4KB is free. */
+#define ENCODE_TASK_STACK_SIZE  (12 * 1024)
 
 typedef struct {
     app_frame_t *frame;         /* shared frame (refcounted; released after encode) */
@@ -153,6 +159,14 @@ static SemaphoreHandle_t s_encode_done_sem = NULL;
 static TaskHandle_t      s_encode_task_handle = NULL;
 static StaticTask_t      s_encode_task_tcb;
 static StackType_t      *s_encode_task_stack = NULL;
+
+/* Audio task: persistent worker (PSRAM stack) — created once, runs one
+ * pass per recording on task notification. Never deleted (static TCB
+ * reuse hazard); stop waits on s_audio_done instead of task deletion. */
+static StackType_t      *s_audio_stack = NULL;
+static StaticTask_t      s_audio_tcb;
+static SemaphoreHandle_t s_audio_done = NULL;     /* one run finished */
+static volatile bool     s_audio_running = false; /* a run is in progress */
 
 /* Forward declarations */
 static esp_err_t init_mp4_muxer(uint32_t width, uint32_t height, uint8_t *spec_info, int spec_info_len);
@@ -197,8 +211,111 @@ esp_err_t app_video_stream_set_video_resolution(photo_resolution_t resolution)
 }
 
 /**
+ * @brief Boot-time SRAM reservation: create the H264 encoder once and keep
+ *        it for the whole runtime
+ *
+ * Pre-allocation strategy (docs/sram-budget.md §10): every large SRAM
+ * consumer is pinned at boot so the boot log shows whether the full
+ * feature set fits, and recording start/stop never moves big blocks.
+ * Recording start/stop only opens/closes the H264 core — esp_h264_enc_close
+ * frees the interrupt/DMA setup but NOT the reference/db/NAL buffers
+ * (only esp_h264_enc_del frees those).
+ *
+ * @return ESP_OK if the H264 encoder (the critical 138KB ref) is reserved
+ */
+esp_err_t app_video_record_boot_reserve(void)
+{
+    if (s_boot_reserved) {
+        return ESP_OK;
+    }
+
+    /* H264 encoder: the reference band (138KB internal DMA) is the reason
+     * this exists — allocate it now, while the heap is untouched by WiFi. */
+    if (s_h264_enc == NULL) {
+        esp_h264_enc_cfg_t h264_cfg = {
+            .pic_type = ESP_H264_RAW_FMT_O_UYY_E_VYY,   /* YUV420 semi-planar interleaved, ISP native */
+            .gop = H264_GOP,
+            .fps = H264_FPS,
+            .res = { .width = H264_RES_WIDTH, .height = H264_RES_HEIGHT },
+            .rc = { .bitrate = H264_BITRATE, .qp_min = 18, .qp_max = 40 },
+        };
+        esp_h264_err_t herr = esp_h264_enc_hw_new(&h264_cfg, &s_h264_enc);
+        if (herr != ESP_H264_ERR_OK || s_h264_enc == NULL) {
+            ESP_LOGE(TAG, "boot reserve: h264 hw_new failed: %d", herr);
+            return ESP_FAIL;
+        }
+        herr = esp_h264_enc_open(s_h264_enc);
+        if (herr != ESP_H264_ERR_OK) {
+            ESP_LOGE(TAG, "boot reserve: h264 open failed: %d", herr);
+            esp_h264_enc_del(s_h264_enc);
+            s_h264_enc = NULL;
+            return ESP_FAIL;
+        }
+        s_h264_open = true;
+
+        /* Encoded output buffer: worst case = one input frame, in PSRAM */
+        s_h264_out_buf = esp_h264_aligned_calloc(16, 1, H264_IN_FRAME_SIZE,
+                                                 &s_h264_out_size,
+                                                 MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (s_h264_out_buf == NULL) {
+            ESP_LOGE(TAG, "boot reserve: no PSRAM for h264 output buffer");
+            esp_h264_enc_close(s_h264_enc);
+            esp_h264_enc_del(s_h264_enc);
+            s_h264_enc = NULL;
+            s_h264_open = false;
+            return ESP_FAIL;
+        }
+        ESP_LOGI(TAG, "boot reserve: H264 encoder pinned (YUV420 %dx%d, %d kbps)",
+                 H264_RES_WIDTH, H264_RES_HEIGHT, H264_BITRATE / 1024);
+    }
+
+    s_boot_reserved = true;
+    return ESP_OK;
+}
+
+/**
+ * @brief Boot-time reservation: pin the PCM encoder
+ *
+ * Registers the default encoder set first (self-contained, independent of
+ * the audio subsystem bring-up order — the codec device opens later) and
+ * then opens the PCM encoder, which stays alive for the whole runtime.
+ *
+ * @return ESP_OK if the PCM encoder is reserved
+ */
+esp_err_t app_video_record_boot_reserve_audio(void)
+{
+    if (recorder_ctx.encoder != NULL) {
+        return ESP_OK;   /* already pinned */
+    }
+
+    esp_audio_err_t aret = esp_audio_enc_register_default();
+    if (aret != ESP_AUDIO_ERR_OK) {
+        ESP_LOGE(TAG, "boot reserve: audio encoder register failed: 0x%x", aret);
+    }
+
+    esp_pcm_enc_config_t pcm_cfg = {
+        .sample_rate = REC_AUDIO_SAMPLE_RATE,
+        .channel = REC_AUDIO_CHANNEL,
+        .bits_per_sample = REC_AUDIO_BITS_PER_SAMPLE,
+        .frame_duration = 10,  // 10ms frame duration
+    };
+    esp_audio_enc_config_t enc_cfg = {
+        .type = ESP_AUDIO_TYPE_PCM,
+        .cfg = &pcm_cfg,
+        .cfg_sz = sizeof(pcm_cfg)
+    };
+    esp_err_t ret = esp_audio_enc_open(&enc_cfg, &recorder_ctx.encoder);
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "boot reserve: PCM encoder open failed: 0x%x", ret);
+        return ESP_FAIL;
+    }
+    ESP_LOGI(TAG, "boot reserve: PCM encoder pinned");
+    return ESP_OK;
+}
+
+/**
  * @brief Start video recording
- * 
+ *
  * @return ESP_OK on success, error code otherwise
  */
 esp_err_t app_video_stream_start_recording(void)
@@ -213,82 +330,35 @@ esp_err_t app_video_stream_start_recording(void)
         return ESP_FAIL;
     }
 
-    // Initialize PCM encoder 
+    // Initialize PCM encoder (pinned at boot by app_video_record_boot_reserve;
+    // the NULL check only guards a failed boot reservation — video continues,
+    // the audio worker exits its run with an error log)
     if (recorder_ctx.encoder == NULL) {
-        // Configure PCM encoder
-        esp_pcm_enc_config_t pcm_cfg = {
-            .sample_rate = REC_AUDIO_SAMPLE_RATE,
-            .channel = REC_AUDIO_CHANNEL,
-            .bits_per_sample = REC_AUDIO_BITS_PER_SAMPLE,
-            .frame_duration = 10,  // 10ms frame duration
-        };
-
-        esp_audio_enc_config_t enc_cfg = {
-            .type = ESP_AUDIO_TYPE_PCM,
-            .cfg = &pcm_cfg,
-            .cfg_sz = sizeof(pcm_cfg)
-        };
-
-        ret = esp_audio_enc_open(&enc_cfg, &recorder_ctx.encoder);
-        if (ret != ESP_OK) {
-            ESP_LOGE(TAG, "Failed to initialize PCM encoder: 0x%x", ret);
-            if (recorder_ctx.recording_mutex) {
-                vSemaphoreDelete(recorder_ctx.recording_mutex);
-                recorder_ctx.recording_mutex = NULL;
-            }
-            return ret;
-        }
-        ESP_LOGI(TAG, "PCM encoder initialized");
+        ESP_LOGE(TAG, "PCM encoder unavailable (boot reserve failed) — audio disabled");
     }
 
-    /* Initialize the H264 encoder. The muxer opens on the first encoded
-     * frame, because its SPS/PPS codec info only exists after the first
-     * IDR. */
+    /* H264 encoder is pinned at boot too. Re-open the core per recording:
+     * close at stop resets the engine (fresh rate control), while the
+     * reference/db/NAL buffers stay allocated. */
     if (s_h264_enc == NULL) {
-        esp_h264_enc_cfg_t h264_cfg = {
-            .pic_type = ESP_H264_RAW_FMT_O_UYY_E_VYY,   /* YUV420 semi-planar interleaved, ISP native */
-            .gop = H264_GOP,
-            .fps = H264_FPS,
-            .res = { .width = H264_RES_WIDTH, .height = H264_RES_HEIGHT },
-            .rc = { .bitrate = H264_BITRATE, .qp_min = 18, .qp_max = 40 },
-        };
-        esp_h264_err_t herr = esp_h264_enc_hw_new(&h264_cfg, &s_h264_enc);
-        if (herr != ESP_H264_ERR_OK || s_h264_enc == NULL) {
-            ESP_LOGE(TAG, "h264 hw_new failed: %d", herr);
-            if (recorder_ctx.recording_mutex) {
-                vSemaphoreDelete(recorder_ctx.recording_mutex);
-                recorder_ctx.recording_mutex = NULL;
-            }
-            return ESP_FAIL;
+        ESP_LOGE(TAG, "H264 encoder unavailable (boot reserve failed)");
+        if (recorder_ctx.recording_mutex) {
+            vSemaphoreDelete(recorder_ctx.recording_mutex);
+            recorder_ctx.recording_mutex = NULL;
         }
-        herr = esp_h264_enc_open(s_h264_enc);
+        return ESP_FAIL;
+    }
+    if (!s_h264_open) {
+        esp_h264_err_t herr = esp_h264_enc_open(s_h264_enc);
         if (herr != ESP_H264_ERR_OK) {
             ESP_LOGE(TAG, "h264 open failed: %d", herr);
-            esp_h264_enc_del(s_h264_enc);
-            s_h264_enc = NULL;
             if (recorder_ctx.recording_mutex) {
                 vSemaphoreDelete(recorder_ctx.recording_mutex);
                 recorder_ctx.recording_mutex = NULL;
             }
             return ESP_FAIL;
         }
-        /* Encoded output buffer: worst case = one input frame, in PSRAM */
-        s_h264_out_buf = esp_h264_aligned_calloc(16, 1, H264_IN_FRAME_SIZE,
-                                                 &s_h264_out_size,
-                                                 MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-        if (s_h264_out_buf == NULL) {
-            ESP_LOGE(TAG, "no PSRAM for h264 output buffer");
-            esp_h264_enc_close(s_h264_enc);
-            esp_h264_enc_del(s_h264_enc);
-            s_h264_enc = NULL;
-            if (recorder_ctx.recording_mutex) {
-                vSemaphoreDelete(recorder_ctx.recording_mutex);
-                recorder_ctx.recording_mutex = NULL;
-            }
-            return ESP_FAIL;
-        }
-        ESP_LOGI(TAG, "H264 encoder ready (YUV420 %dx%d, %d kbps)",
-                 H264_RES_WIDTH, H264_RES_HEIGHT, H264_BITRATE / 1024);
+        s_h264_open = true;
     }
 
     // Reset timing variables for new recording
@@ -339,8 +409,29 @@ esp_err_t app_video_stream_start_recording(void)
     }
     ESP_LOGI(TAG, "encode task started on core 1");
 
-    // Create audio capture and encode task
-    xTaskCreatePinnedToCore(audio_capture_encode_task, "audio_cap_enc_task", 4096, NULL, 5, &recorder_ctx.audio_capture_task_handle, 0);
+    // Create audio capture and encode task (persistent worker, PSRAM stack)
+    if (recorder_ctx.audio_capture_task_handle == NULL) {
+        s_audio_stack = heap_caps_malloc(4096, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (s_audio_stack == NULL) {
+            ESP_LOGE(TAG, "no PSRAM for audio task stack");
+            recorder_ctx.recording = false;
+            app_video_record_teardown_encode();
+            return ESP_FAIL;
+        }
+        s_audio_done = xSemaphoreCreateBinary();
+        recorder_ctx.audio_capture_task_handle = xTaskCreateStaticPinnedToCore(
+            audio_capture_encode_task, "audio_cap_enc",
+            4096 / sizeof(StackType_t), NULL, 5, s_audio_stack, &s_audio_tcb, 0);
+        if (recorder_ctx.audio_capture_task_handle == NULL) {
+            ESP_LOGE(TAG, "failed to create audio task");
+            recorder_ctx.recording = false;
+            app_video_record_teardown_encode();
+            return ESP_FAIL;
+        }
+        ESP_LOGI(TAG, "audio task created on core 0 (PSRAM stack)");
+    }
+    s_audio_running = true;
+    xTaskNotifyGive(recorder_ctx.audio_capture_task_handle);
 
     return ret;
 }
@@ -356,53 +447,64 @@ esp_err_t app_video_stream_stop_recording(void)
     ESP_LOGI(TAG, "Stopping recording");
 
     // Set stop flag
-    xSemaphoreTake(recorder_ctx.recording_mutex, portMAX_DELAY);
-    recorder_ctx.recording = false;
-    xSemaphoreGive(recorder_ctx.recording_mutex);
+    if (recorder_ctx.recording_mutex != NULL) {
+        xSemaphoreTake(recorder_ctx.recording_mutex, portMAX_DELAY);
+        recorder_ctx.recording = false;
+        xSemaphoreGive(recorder_ctx.recording_mutex);
+    } else {
+        /* A failed start deleted the mutex already (e.g. h264 hw_new ran
+         * out of memory) — just clear the flag. */
+        recorder_ctx.recording = false;
+    }
 
-    if (recorder_ctx.audio_capture_task_handle != NULL) {
-        vTaskDelay(pdMS_TO_TICKS(100));
-        if (eTaskGetState(recorder_ctx.audio_capture_task_handle) != eDeleted) {
-            ESP_LOGI(TAG, "Waiting for audio capture task to end");
-            for (int i = 0; i < 30 && eTaskGetState(recorder_ctx.audio_capture_task_handle) != eDeleted; i++) {
-                vTaskDelay(pdMS_TO_TICKS(100));
-            }
-            if (eTaskGetState(recorder_ctx.audio_capture_task_handle) != eDeleted) {
-                ESP_LOGW(TAG, "Force deleting audio capture task");
-                vTaskDelete(recorder_ctx.audio_capture_task_handle);
-            }
+    /* Audio task is a persistent worker now (PSRAM stack, never deleted):
+     * wait for its current run to finish instead of task deletion. */
+    if (s_audio_done != NULL && s_audio_running) {
+        if (xSemaphoreTake(s_audio_done, pdMS_TO_TICKS(3000)) != pdTRUE) {
+            ESP_LOGW(TAG, "audio task did not finish in time");
         }
-        recorder_ctx.audio_capture_task_handle = NULL;
     }
 
     /* Wait for the encode task to drain and exit before tearing down the
-     * muxer/encoder it is using. */
+     * muxer/encoder it is using. The done sem is given right BEFORE the
+     * task self-deletes — wait for the deletion to complete (the idle task
+     * finalizes it) before teardown frees the task's PSRAM stack: freeing
+     * a stack the task is still executing on clobbers its canary and shows
+     * up as a bogus stack-overflow panic. */
     if (s_encode_done_sem != NULL) {
         if (xSemaphoreTake(s_encode_done_sem, pdMS_TO_TICKS(3000)) != pdTRUE) {
             ESP_LOGW(TAG, "encode task did not exit in time, force deleting");
             vTaskDelete(s_encode_task_handle);
             s_encode_task_handle = NULL;
+            app_video_record_teardown_encode();
+        } else {
+            bool deleted = false;
+            for (int i = 0; i < 100; i++) {
+                if (eTaskGetState(s_encode_task_handle) == eDeleted) {
+                    deleted = true;
+                    break;
+                }
+                vTaskDelay(pdMS_TO_TICKS(10));
+            }
+            if (deleted) {
+                app_video_record_teardown_encode();
+            } else {
+                ESP_LOGW(TAG, "encode task stuck in exit — leaking encode resources");
+                s_encode_task_handle = NULL;
+            }
         }
-        app_video_record_teardown_encode();
     }
 
-    // Close PCM encoder
-    if (recorder_ctx.encoder != NULL) {
-        esp_audio_enc_close(recorder_ctx.encoder);
-        recorder_ctx.encoder = NULL;
-    }
+    // PCM encoder stays pinned for the whole runtime (boot reserve)
 
     recorder_ctx.video_frame_count = 0;
 
-    // Teardown H264 encoder
-    if (s_h264_enc != NULL) {
+    /* Close the H264 core only: resets the engine for the next recording
+     * (fresh rate control) while the reference/db/NAL buffers and the
+     * output buffer stay allocated (boot reserve). */
+    if (s_h264_open) {
         esp_h264_enc_close(s_h264_enc);
-        esp_h264_enc_del(s_h264_enc);
-        s_h264_enc = NULL;
-    }
-    if (s_h264_out_buf != NULL) {
-        esp_h264_free(s_h264_out_buf);
-        s_h264_out_buf = NULL;
+        s_h264_open = false;
     }
 
     // Deinitialize MP4 muxer
@@ -748,7 +850,8 @@ static void encode_task(void *arg)
     if (s_encode_done_sem) {
         xSemaphoreGive(s_encode_done_sem);
     }
-    ESP_LOGI(TAG, "encode task exited");
+    ESP_LOGI(TAG, "encode task exited (stack min free=%d)",
+             (int)uxTaskGetStackHighWaterMark(NULL));
     vTaskDelete(NULL);
 }
 
@@ -948,22 +1051,25 @@ static esp_err_t deinit_mp4_muxer(void)
  */
 static void audio_capture_encode_task(void *pvParameters)
 {
-    ESP_LOGI(TAG, "Audio capture and encode task started");
+    /* Persistent worker: one pass per recording, triggered by task
+     * notification. Never deletes itself (static PSRAM stack/TCB). */
+    for (;;) {
+        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+
+        ESP_LOGI(TAG, "Audio capture and encode task started");
 
     // Check if PCM encoder is valid
     if (recorder_ctx.encoder == NULL) {
         ESP_LOGE(TAG, "PCM encoder handle is NULL, cannot proceed with audio capture");
-        vTaskDelete(NULL);
-        return;
+        goto audio_run_done;
     }
 
     int pcm_frame_size = 0, output_frame_size = 0;
     esp_err_t ret = esp_audio_enc_get_frame_size(recorder_ctx.encoder, &pcm_frame_size, &output_frame_size);
     if (ret != ESP_OK || pcm_frame_size == 0 || output_frame_size == 0) {
-        ESP_LOGE(TAG, "Failed to get PCM frame size: %x, pcm_frame_size: %d, output_frame_size: %d", 
+        ESP_LOGE(TAG, "Failed to get PCM frame size: %x, pcm_frame_size: %d, output_frame_size: %d",
                  ret, pcm_frame_size, output_frame_size);
-        vTaskDelete(NULL);
-        return;
+        goto audio_run_done;
     }
     ESP_LOGI(TAG, "PCM frame size: input=%d, output=%d", pcm_frame_size, output_frame_size);
     
@@ -973,8 +1079,7 @@ static void audio_capture_encode_task(void *pvParameters)
                                                      MALLOC_CAP_SPIRAM);
     if (sample_buffer == NULL) {
         ESP_LOGE(TAG, "Failed to allocate sample buffer");
-        vTaskDelete(NULL);
-        return;
+        goto audio_run_done;
     }
     
     // Allocate encode buffer
@@ -985,8 +1090,7 @@ static void audio_capture_encode_task(void *pvParameters)
     if (enc_data == NULL) {
         ESP_LOGE(TAG, "Failed to allocate encode buffer");
         free(sample_buffer);
-        vTaskDelete(NULL);
-        return;
+        goto audio_run_done;
     }
     
     // Initialize ring buffer for audio data
@@ -998,8 +1102,7 @@ static void audio_capture_encode_task(void *pvParameters)
         ESP_LOGE(TAG, "Failed to allocate audio ring buffer");
         free(enc_data);
         free(sample_buffer);
-        vTaskDelete(NULL);
-        return;
+        goto audio_run_done;
     }
     
     size_t ring_buf_write_pos = 0;
@@ -1185,7 +1288,11 @@ static void audio_capture_encode_task(void *pvParameters)
     }
     
     ESP_LOGI(TAG, "Audio capture and encode task ended");
-    vTaskDelete(NULL);
+
+audio_run_done:
+        s_audio_running = false;
+        xSemaphoreGive(s_audio_done);
+    }   /* for (;;) */
 }
 /**
  * @brief Check whether a new MP4 video can be stored

@@ -7,6 +7,7 @@
 #include "esp_sleep.h"
 #include "esp_timer.h"
 #include "esp_system.h"
+#include "esp_heap_caps.h"
 #include "driver/gpio.h"
 #include "driver/jpeg_decode.h"
 #include "bsp/esp-bsp.h"
@@ -421,11 +422,27 @@ static void app_storage_check_sd_card_task(void *pvParameters)
     vTaskDelete(NULL);
 }
 
+/* SD check task: PSRAM static stack (on-chip SRAM is budgeted) */
+static StackType_t *s_sd_check_stack = NULL;
+static StaticTask_t s_sd_check_tcb;
+
 /**
  * @brief Initialize storage subsystem
  */
 esp_err_t app_storage_init(void) {
-    xTaskCreate(app_storage_check_sd_card_task, "app_storage_check_sd_card_task", 1024 * 6, NULL, 5, NULL);
+    s_sd_check_stack = heap_caps_malloc(1024 * 6,
+                                        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (s_sd_check_stack == NULL) {
+        ESP_LOGE(TAG, "No PSRAM for SD check task stack");
+        return ESP_OK;   /* keep the old silent-failure semantics */
+    }
+    TaskHandle_t t = xTaskCreateStatic(app_storage_check_sd_card_task,
+                                       "app_storage_check_sd_card_task",
+                                       1024 * 6 / sizeof(StackType_t),
+                                       NULL, 5, s_sd_check_stack, &s_sd_check_tcb);
+    if (t == NULL) {
+        ESP_LOGE(TAG, "Failed to create SD check task");
+    }
 
     return ESP_OK;
 }

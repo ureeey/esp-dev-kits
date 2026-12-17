@@ -26,6 +26,7 @@ typedef enum {
     UI_PAGE_SETTINGS,       // Settings page
     UI_PAGE_VERSION,        // Version info page
     UI_PAGE_WIFI,           // WiFi scan page
+    UI_PAGE_WIFI_QR,        // Set WIFI page (QR code via camera)
     UI_PAGE_BLE,            // BLE central page (scales)
     UI_PAGE_MAX             // Page count
 } ui_page_t;
@@ -83,6 +84,17 @@ void ui_extra_btn_encoder(void);
  * @return Current page enum value
  */
 ui_page_t ui_extra_get_current_page(void);
+
+/**
+ * @brief Whether the current page shows the live camera view
+ *
+ * The image_capture router uses this to decide where frames go: preview
+ * and QR branches only run on pages that show the camera (VIDEO MODE and
+ * Set WIFI). Everywhere else the camera pipeline idles.
+ *
+ * @return true if the current page shows the camera
+ */
+bool ui_extra_page_shows_camera(void);
 
 /**
  * @brief Get chosen page

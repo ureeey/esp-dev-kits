@@ -145,14 +145,21 @@ esp_err_t app_video_stream_set_flash_light(bool is_on)
 
 /**
  * @brief Start video recording
- * 
- * @return ESP_OK on success
+ *
+ * @return ESP_OK on success, error code otherwise
  */
 esp_err_t app_video_stream_take_video(void)
 {
     camera_state.flags.is_take_video = true;
-    app_video_stream_start_recording();
-    return ESP_OK;
+    esp_err_t ret = app_video_stream_start_recording();
+    if (ret != ESP_OK) {
+        /* Recording did not start: clear the flag so the router does not
+         * keep feeding a dead encode path, and tear down whatever the
+         * failed start already created (e.g. the PCM encoder). */
+        camera_state.flags.is_take_video = false;
+        app_video_stream_stop_recording();
+    }
+    return ret;
 }
 
 /**
@@ -378,38 +385,46 @@ static bool camera_video_frame_operation(uint8_t *camera_buf, uint8_t camera_buf
     if (recording) {
         /* Encode branch = recording main path */
         app_frame_add_ref(f);
-        if (!app_video_record_submit_frame(f)) {
-            app_frame_release(f);   /* queue full: encode reference dropped */
-        }
-
-        /* Preview branch, every 2nd frame: keeps the PPA off the PSRAM bus
-         * half the time while recording (arbitration latency is the fps
-         * bottleneck). Viewfinder runs at 12.5fps. */
-        static uint32_t s_preview_toggle = 0;
-        if ((s_preview_toggle++ & 1) == 0) {
-            app_frame_add_ref(f);
-            app_preview_push(f);
+        if (app_video_record_submit_frame(f)) {
+            /* Ownership transferred to the encode task; the frame stays
+             * alive until it releases its ref. */
+            /* Preview branch, every 2nd frame: keeps the PPA off the PSRAM bus
+             * half the time while recording (arbitration latency is the fps
+             * bottleneck). Viewfinder runs at 12.5fps. */
+            static uint32_t s_preview_toggle = 0;
+            if ((s_preview_toggle++ & 1) == 0) {
+                app_frame_add_ref(f);
+                app_preview_push(f);
+            }
+        } else {
+            /* Queue full / recording aborted: the release IS the last ref,
+             * so the frame was just QBUF'd back to the driver. Mark it dead
+             * so the discard check below and no other branch can touch it —
+             * a frame must go back to the driver exactly once. */
+            app_frame_release(f);
+            f = NULL;
         }
     } else {
         /* Preview branch = main path, but only on pages where the camera is
-         * actually visible (VIDEO MODE; the main menu and info pages cover
-         * the canvas with opaque backdrops). Elsewhere the frame goes back
-         * immediately — the "neither recording nor preview" state. */
-        ui_page_t page = ui_extra_get_current_page();
-        if (page == UI_PAGE_VIDEO_MODE) {
+         * actually visible (VIDEO MODE, Set WIFI; the main menu and info
+         * pages cover the canvas with opaque backdrops). Elsewhere the
+         * frame goes back immediately — the "neither recording nor
+         * preview" state. */
+        if (ui_extra_page_shows_camera()) {
             app_frame_add_ref(f);
             app_preview_push(f);
         }
 
         /* QR branch: strict rule — listens only while the preview main
-         * path is alive (armed AND on VIDEO MODE, never while recording) */
-        if (app_qr_is_armed() && page == UI_PAGE_VIDEO_MODE) {
+         * path is alive (armed AND on a camera page, never while
+         * recording) */
+        if (app_qr_is_armed() && ui_extra_page_shows_camera()) {
             app_frame_add_ref(f);
             app_qr_push(f);
         }
     }
 
-    if (atomic_load(&f->refs) == 0) {
+    if (f != NULL && atomic_load(&f->refs) == 0) {
         app_frame_discard(f);   /* no branch took it */
     }
 

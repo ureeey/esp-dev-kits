@@ -7,7 +7,8 @@
  *      RGB565 PSRAM buffer (~30ms) — the camera frame is released right
  *      after this, so quirc's slow decode never blocks the buffer pool.
  *   2. quirc decodes on the QR module's own buffer (60-100ms, offline).
- *   3. Payload is printed to the serial console.
+ *   3. Results are reported through the result callback (registered by
+ *      the Set WIFI page or by the console 'qr' command).
  */
 
 #include <stdio.h>
@@ -47,6 +48,11 @@ static int64_t s_last_print_us = 0;
 static bool s_dump_pending = false;
 static bool s_dump_gray_pending = false;
 
+/* Result callback (registered by the Set WIFI page or the console 'qr'
+ * command; last registration wins). Called from the qr task only. */
+static app_qr_result_cb_t s_result_cb = NULL;
+static void *s_result_cb_ctx = NULL;
+
 /* gray image stats (min/max/mean) of the last decode, for diagnostics */
 static uint32_t s_gray_min = 0, s_gray_max = 0;
 static uint64_t s_gray_sum = 0;
@@ -67,6 +73,7 @@ static ppa_srm_oper_config_t s_qr_srm;   /* static: keeps the task stack small *
 /*--------------- lazy init ---------------*/
 
 static void qr_task(void *arg);
+static void qr_report(app_qr_event_t evt, const char *detail);
 
 static esp_err_t qr_lazy_init(void)
 {
@@ -289,7 +296,6 @@ static void decode_frame(app_frame_t *f)
     int64_t t2 = esp_timer_get_time();
 
     int count = quirc_count(s_quirc);
-    bool inverted_try = false;
 
     /* Inverted (white-on-black) QR codes are common (dark-mode generator
      * apps). quirc only finds black-on-white, so retry with the image
@@ -302,23 +308,12 @@ static void decode_frame(app_frame_t *f)
         }
         quirc_end(s_quirc);
         count = quirc_count(s_quirc);
-        inverted_try = true;
     }
 
-    /* While aiming, throttle the not-found chatter to ~1Hz (printf is not
-     * affected by log_level) */
-    bool printed = false;
-    if (count > 0 || (esp_timer_get_time() - s_last_print_us) > 1000000) {
-        printf("QR: found %d code(s)%s [ppa %lld ms, gray %lld ms, quirc %lld ms] "
-               "gray min=%lu max=%lu mean=%llu\n",
-               count, inverted_try ? " (inverted)" : "",
-               (t1 - t0) / 1000, (t2 - t1) / 1000,
-               (esp_timer_get_time() - t2) / 1000,
-               (unsigned long)s_gray_min, (unsigned long)s_gray_max,
-               s_gray_sum / (QR_OUT_W * QR_OUT_H));
-        s_last_print_us = esp_timer_get_time();
-        printed = true;
-    }
+    /* While aiming, throttle the not-found / decode-failed chatter to ~1Hz
+     * (the UI shows a static "Scanning..." state meanwhile) */
+    static char s_report_buf[192];
+    bool may_report = (esp_timer_get_time() - s_last_print_us) > 1000000;
 
     /* quirc_code (~3.9KB bitmap) + quirc_data (~8.9KB payload buffer) as
      * stack locals would blow even a 16KB task stack — the compiler frames
@@ -326,42 +321,59 @@ static void decode_frame(app_frame_t *f)
      * one decode at a time. */
     static struct quirc_code s_code;
     static struct quirc_data s_data;
-    bool any_success = false;
+
+    if (count == 0) {
+        if (may_report) {
+            s_last_print_us = esp_timer_get_time();
+            snprintf(s_report_buf, sizeof(s_report_buf),
+                     "nothing detected — make the code fill a large part of "
+                     "the frame [ppa %lld ms, gray %lld ms, quirc %lld ms] "
+                     "gray min=%lu max=%lu mean=%llu",
+                     (t1 - t0) / 1000, (t2 - t1) / 1000,
+                     (esp_timer_get_time() - t2) / 1000,
+                     (unsigned long)s_gray_min, (unsigned long)s_gray_max,
+                     s_gray_sum / (QR_OUT_W * QR_OUT_H));
+            qr_report(APP_QR_EVT_SCANNING, s_report_buf);
+        }
+        return;
+    }
+
     for (int i = 0; i < count; i++) {
         quirc_extract(s_quirc, i, &s_code);
         quirc_decode_error_t err = quirc_decode(&s_code, &s_data);
-        if (err == QUIRC_SUCCESS) {
-            printf("QR[%d] version=%d payload=\"%s\"\n", i, s_data.version, s_data.payload);
-
-            /* WiFi config QR: parse and connect (same path as the
-             * 'wifi connect' console command — NVS + auto-connect) */
-            char ssid[33] = {0};
-            char pass[65] = {0};
-            if (wifi_payload_parse((const char *)s_data.payload,
-                                   ssid, sizeof(ssid), pass, sizeof(pass))) {
-                printf("QR: WiFi config detected — connecting to \"%s\"...\n", ssid);
-                esp_err_t ret = app_wifi_connect(ssid, pass);
-                if (ret == ESP_OK) {
-                    char ip[16];
-                    app_wifi_get_ip(ip, sizeof(ip));
-                    printf("QR: connected! IP: %s (saved to NVS, auto-connects next time)\n", ip);
-                } else {
-                    printf("QR: connect failed: %s (use 'wifi connect' to retry)\n",
-                           esp_err_to_name(ret));
-                }
+        if (err != QUIRC_SUCCESS) {
+            if (may_report) {
+                s_last_print_us = esp_timer_get_time();
+                snprintf(s_report_buf, sizeof(s_report_buf),
+                         "decode failed: %s", quirc_strerror(err));
+                qr_report(APP_QR_EVT_SCANNING, s_report_buf);
             }
-            any_success = true;
-            break;   /* one code is enough */
-        } else {
-            printf("QR[%d] decode failed: %s\n", i, quirc_strerror(err));
+            continue;
         }
-    }
-    if (printed && count == 0) {
-        printf("QR: nothing detected — make the code fill a large part of the frame\n");
-    }
-    if (any_success) {
-        printf("QR: decoded, auto-disarmed (re-arm with 'qr')\n");
-        s_armed = false;
+
+        /* Decoded a payload (any code — not necessarily WiFi config) */
+        qr_report(APP_QR_EVT_FOUND, (const char *)s_data.payload);
+
+        /* WiFi config QR: parse and connect (same path as the 'wifi
+         * connect' console command — NVS + auto-connect) */
+        char ssid[33] = {0};
+        char pass[65] = {0};
+        if (!wifi_payload_parse((const char *)s_data.payload,
+                                ssid, sizeof(ssid), pass, sizeof(pass))) {
+            continue;   /* not a WiFi code: keep scanning */
+        }
+
+        qr_report(APP_QR_EVT_CONNECTING, ssid);
+        esp_err_t ret = app_wifi_connect(ssid, pass);
+        s_armed = false;   /* auto-disarm: done, one way or the other */
+        if (ret == ESP_OK) {
+            char ip[16];
+            app_wifi_get_ip(ip, sizeof(ip));
+            qr_report(APP_QR_EVT_CONNECTED, ip);
+        } else {
+            qr_report(APP_QR_EVT_FAILED, esp_err_to_name(ret));
+        }
+        break;   /* one code is enough */
     }
 }
 
@@ -387,13 +399,35 @@ static void qr_task(void *arg)
 
 /*--------------- public API ---------------*/
 
+static void qr_report(app_qr_event_t evt, const char *detail)
+{
+    if (s_result_cb != NULL) {
+        s_result_cb(evt, detail, s_result_cb_ctx);
+    }
+}
+
+esp_err_t app_qr_boot_init(void)
+{
+    /* Pre-allocation strategy: pin the QR pipeline (PPA client + buffers +
+     * task) into the boot budget. Idempotent. */
+    return qr_lazy_init();
+}
+
+void app_qr_set_result_cb(app_qr_result_cb_t cb, void *ctx)
+{
+    s_result_cb = cb;
+    s_result_cb_ctx = ctx;
+}
+
 bool app_qr_trigger_once(void)
 {
     /* Strict availability rule: QR listens only while the preview main
-     * path is alive — the camera must be visible (VIDEO MODE page) and
-     * no recording may be running (the router disables QR by policy). */
-    if (ui_extra_get_current_page() != UI_PAGE_VIDEO_MODE) {
-        ESP_LOGW(TAG, "arm failed: camera not visible on this page (open VIDEO MODE)");
+     * path is alive — the camera must be visible (VIDEO MODE or Set WIFI
+     * page) and no recording may be running (the router disables QR by
+     * policy). */
+    if (!ui_extra_page_shows_camera()) {
+        ESP_LOGW(TAG, "arm failed: camera not visible on this page "
+                      "(open VIDEO MODE or Set WIFI)");
         return false;
     }
     if (app_video_record_is_recording()) {

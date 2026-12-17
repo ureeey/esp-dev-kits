@@ -16,12 +16,20 @@
 
 #include "app_control.h"
 #include "app_video_stream.h"
+#include "app_video_record.h"
+#include "app_qr.h"
 #include "app_storage.h"
 #include "app_qma6100.h"
 #include "app_console.h"
+#include "esp_heap_caps.h"
 #include "app_wifi.h"
 
 static const char *TAG = "main";
+
+/* Boot reservation verdicts (set in app_main, logged at its end) */
+static esp_err_t s_reserve_ret = ESP_FAIL;
+static esp_err_t s_pcm_reserve_ret = ESP_FAIL;
+static esp_err_t s_qr_reserve_ret = ESP_FAIL;
 
 void app_main(void)
 {
@@ -64,6 +72,23 @@ void app_main(void)
     ESP_LOGI(TAG, "Initialize the storage");
     ESP_ERROR_CHECK(app_storage_init());
 
+    /* Boot-time SRAM reservation (pre-allocation strategy): pin the H264
+     * encoder (138KB internal reference band), the PCM encoder and the QR
+     * pipeline into the heap NOW, before WiFi brings its stack up 10 s
+     * later. The budget log at the end of app_main then tells at boot
+     * whether the full feature set fits — recording start/stop never
+     * moves big blocks. */
+    s_reserve_ret = app_video_record_boot_reserve();
+    s_pcm_reserve_ret = app_video_record_boot_reserve_audio();
+    s_qr_reserve_ret = app_qr_boot_init();
+
+    // Boot auto-connect: if NVS holds WiFi credentials, a worker brings up
+    // the esp-hosted SDIO link 10 s after boot (letting SD card enumeration
+    // settle on the shared SDMMC controller) and connects. Without stored
+    // credentials WiFi stays lazy (first use of the WiFi page / 'wifi'
+    // console command brings it up) — see app_wifi_init().
+    app_wifi_boot_autoconnect();
+
     // Turn on the display backlight
     bsp_display_backlight_on();
 
@@ -79,16 +104,20 @@ void app_main(void)
     ESP_LOGI(TAG, "Initialize the serial console");
     ESP_ERROR_CHECK(app_console_init());
 
-    // WiFi is NOT started at boot: the esp-hosted SDIO link to the C6 is
-    // brought up lazily on the first entry to the WiFi page (or the first
-    // 'wifi' console command) — see app_wifi_init(). This keeps SDIO off
-    // the shared SDMMC controller during boot-time SD card enumeration.
-
     /* Log policy: max level is VERBOSE (so V logs exist for on-demand
      * debugging), but EVERY tag defaults to INFO at runtime. Components that
      * raised their own tags during boot (e.g. esp_video's ISP) are swept
      * back down here. */
     esp_log_level_set("*", ESP_LOG_INFO);
+
+    /* Boot-time SRAM settlement: printed after every subsystem initialized
+     * (WiFi comes up 10 s later and consumes only small blocks). */
+    ESP_LOGI(TAG, "SRAM budget: internal free=%d largest=%d | H264=%s PCM=%s QR=%s",
+             (int)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+             (int)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),
+             (s_reserve_ret == ESP_OK) ? "OK" : "FAIL",
+             (s_pcm_reserve_ret == ESP_OK) ? "OK" : "FAIL",
+             (s_qr_reserve_ret == ESP_OK) ? "OK" : "FAIL");
 
     ESP_LOGI(TAG, "Application initialization completed");
 }

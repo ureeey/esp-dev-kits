@@ -253,10 +253,38 @@ static int cmd_ble(int argc, char **argv)
 }
 
 /*--------------- command: qr ---------------*/
+/* Console-side QR result callback: prints the same diagnostics the old
+ * printf-in-app_qr path produced. Registered per arming — a later
+ * registration (e.g. the Set WIFI page) takes over the single slot. */
+static void qr_console_result_cb(app_qr_event_t evt, const char *detail, void *ctx)
+{
+    switch (evt) {
+        case APP_QR_EVT_SCANNING:
+            printf("QR: %s\n", detail);
+            break;
+        case APP_QR_EVT_FOUND:
+            printf("QR: decoded payload=\"%s\"\n", detail);
+            break;
+        case APP_QR_EVT_CONNECTING:
+            printf("QR: WiFi config detected — connecting to \"%s\"...\n", detail);
+            break;
+        case APP_QR_EVT_CONNECTED:
+            printf("QR: connected! IP: %s (saved to NVS, auto-connects next time)\n", detail);
+            printf("QR: auto-disarmed (re-arm with 'qr')\n");
+            break;
+        case APP_QR_EVT_FAILED:
+            printf("QR: connect failed: %s\n", detail);
+            printf("QR: auto-disarmed (re-arm with 'qr')\n");
+            break;
+    }
+}
+
 static int cmd_qr(int argc, char **argv)
 {
+    app_qr_set_result_cb(qr_console_result_cb, NULL);
     if (!app_qr_trigger_once()) {
-        printf("QR: arm failed — open the VIDEO MODE page first (and stop recording)\n");
+        printf("QR: arm failed — open the VIDEO MODE or Set WIFI page first "
+               "(and stop recording)\n");
         return 1;
     }
     printf("QR: capture armed — the next camera frame will be decoded\n");
@@ -275,8 +303,10 @@ static int cmd_qr_stop(int argc, char **argv)
 /*--------------- command: qr-dump ---------------*/
 static int cmd_qr_dump(int argc, char **argv)
 {
+    app_qr_set_result_cb(qr_console_result_cb, NULL);
     if (!app_qr_trigger_dump()) {
-        printf("QR: arm failed — open the VIDEO MODE page first (and stop recording)\n");
+        printf("QR: arm failed — open the VIDEO MODE or Set WIFI page first "
+               "(and stop recording)\n");
         return 1;
     }
     printf("QR: armed with dump — aim the code; three files will be written\n");

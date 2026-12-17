@@ -12,6 +12,29 @@
 esp_err_t app_video_record_init(void);
 
 /**
+ * @brief Boot-time SRAM reservation (pre-allocation strategy)
+ *
+ * Creates the H264 encoder (pinning the 138KB internal reference band,
+ * db and NAL buffers) once, and keeps it for the whole runtime.
+ * Recording start/stop only opens/closes the H264 core. Call once at
+ * boot, BEFORE WiFi brings up its stack, so the boot log shows whether
+ * the full feature set fits in SRAM.
+ *
+ * @return ESP_OK if the H264 encoder is reserved
+ */
+esp_err_t app_video_record_boot_reserve(void);
+
+/**
+ * @brief Boot-time reservation: pin the PCM encoder
+ *
+ * Registers the default encoder set (self-contained, order-independent)
+ * and opens the PCM encoder, which stays alive for the whole runtime.
+ *
+ * @return ESP_OK if the PCM encoder is reserved
+ */
+esp_err_t app_video_record_boot_reserve_audio(void);
+
+/**
  * @brief Submit a frame to the encode branch (zero-copy, refcounted)
  *
  * Called from the image_capture router while recording. The router has

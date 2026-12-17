@@ -16,6 +16,7 @@
 #include "esp_log.h"
 #include "esp_heap_caps.h"
 #include "esp_timer.h"
+#include "esp_private/esp_cache_private.h"
 #include "driver/ppa.h"
 
 #include "freertos/FreeRTOS.h"
@@ -23,18 +24,32 @@
 
 #include "quirc.h"
 
+#include "ui_extra.h"
+#include "app_video_record.h"
+#include "app_wifi.h"
 #include "app_qr.h"
 
 static const char *TAG = "app_qr";
 
 #define QR_OUT_W 768
 #define QR_OUT_H 432
-#define QR_TASK_STACK_SIZE (8 * 1024)
+/* 24KB: quirc_decode() has a local uint8_t data[QUIRC_MAX_PAYLOAD] (8.9KB)
+ * plus the ECC call chain — an 8KB stack overflows only when a code is
+ * actually found (the deep path never ran with 0 grids, which is why the
+ * crash appeared at the first successful detection). */
+#define QR_TASK_STACK_SIZE (24 * 1024)
 #define QR_TASK_PRIORITY    4
 #define QR_TASK_CORE        1   /* recording is disabled while QR runs, so
                                  * core1 (encode's core) is idle */
 
 static bool s_armed = false;
+static int64_t s_last_print_us = 0;
+static bool s_dump_pending = false;
+static bool s_dump_gray_pending = false;
+
+/* gray image stats (min/max/mean) of the last decode, for diagnostics */
+static uint32_t s_gray_min = 0, s_gray_max = 0;
+static uint64_t s_gray_sum = 0;
 
 /* Latest-frame-wins slot, guarded against image_capture's push */
 static app_frame_t *s_slot = NULL;
@@ -68,7 +83,11 @@ static esp_err_t qr_lazy_init(void)
         return ret;
     }
 
-    s_qr_rgb565 = heap_caps_aligned_alloc(64, QR_OUT_W * QR_OUT_H * 2, MALLOC_CAP_SPIRAM);
+    /* PPA requires the out buffer aligned to the PSRAM cache line size
+     * (128 bytes on P4 — a 64-byte alignment is NOT enough) */
+    size_t cache_align = 64;
+    esp_cache_get_alignment(MALLOC_CAP_SPIRAM, &cache_align);
+    s_qr_rgb565 = heap_caps_aligned_alloc(cache_align, QR_OUT_W * QR_OUT_H * 2, MALLOC_CAP_SPIRAM);
     if (s_qr_rgb565 == NULL) {
         ESP_LOGE(TAG, "No PSRAM for QR output buffer");
         return ESP_ERR_NO_MEM;
@@ -131,6 +150,51 @@ void app_qr_push(app_frame_t *f)
 
 /*--------------- decode ---------------*/
 
+/* Parse the standard WiFi config QR payload: WIFI:T:<auth>;S:<ssid>;P:<pass>;;
+ * Fields may appear in any order; values support \-escapes (\; \: \, \\) */
+static bool wifi_payload_parse(const char *payload,
+                               char *ssid, size_t ssid_len,
+                               char *pass, size_t pass_len)
+{
+    if (strncmp(payload, "WIFI:", 5) != 0) {
+        return false;
+    }
+    ssid[0] = '\0';
+    pass[0] = '\0';
+
+    const char *p = payload + 5;
+    while (*p != '\0') {
+        if (p[1] == ':' && strchr("TSPH", p[0]) != NULL) {
+            char kind = p[0];
+            p += 2;
+            char *dst = (kind == 'S') ? ssid : (kind == 'P') ? pass : NULL;
+            size_t cap = (kind == 'S') ? ssid_len - 1 : pass_len - 1;
+            size_t n = 0;
+            while (*p != '\0' && *p != ';') {
+                if (*p == '\\' && p[1] != '\0') {
+                    p++;          /* unescape the next char */
+                }
+                if (dst != NULL && n < cap) {
+                    dst[n++] = *p;
+                }
+                p++;
+            }
+            if (dst != NULL) {
+                dst[n] = '\0';
+            }
+        }
+        if (*p == ';') {
+            if (p[1] == ';') {
+                break;            /* ";;" terminates the payload */
+            }
+            p++;
+        } else if (*p != '\0') {
+            p++;
+        }
+    }
+    return ssid[0] != '\0';
+}
+
 static void decode_frame(app_frame_t *f)
 {
     int64_t t0 = esp_timer_get_time();
@@ -158,6 +222,30 @@ static void decode_frame(app_frame_t *f)
     esp_err_t ret = ppa_do_scale_rotate_mirror(s_ppa_client, &s_qr_srm);
     int64_t t1 = esp_timer_get_time();
 
+    /* Diagnostic dump, stage 1 — must run BEFORE app_frame_release(): the
+     * camera buffer is recycled after the release and the sensor rewrites
+     * it, so the pre-PPA data would be gone. */
+    if (s_dump_pending) {
+        s_dump_pending = false;
+        s_dump_gray_pending = true;
+
+        FILE *fp = fopen("/sdcard/qr_pre.yuv420", "wb");
+        if (fp) {
+            fwrite(f->buf, 1, f->w * f->h * 3 / 2, fp);
+            fclose(fp);
+            printf("QR: dumped camera frame (pre-PPA) to /sdcard/qr_pre.yuv420\n");
+        } else {
+            printf("QR: pre dump failed — SD card mounted?\n");
+        }
+
+        fp = fopen("/sdcard/qr_post.rgb565", "wb");
+        if (fp) {
+            fwrite(s_qr_rgb565, 1, QR_OUT_W * QR_OUT_H * 2, fp);
+            fclose(fp);
+            printf("QR: dumped PPA output to /sdcard/qr_post.rgb565\n");
+        }
+    }
+
     /* Release the camera frame immediately: the slow part (quirc) works on
      * the QR module's own PSRAM buffer and must not hold up the pool. */
     app_frame_release(f);
@@ -170,29 +258,110 @@ static void decode_frame(app_frame_t *f)
     /* RGB565 -> grayscale (green channel) directly into the quirc buffer */
     uint8_t *gray = quirc_begin(s_quirc, NULL, NULL);
     const uint16_t *rgb = (const uint16_t *)s_qr_rgb565;
+    uint32_t gmin = 255, gmax = 0;
+    uint64_t gsum = 0;
     for (int i = 0; i < QR_OUT_W * QR_OUT_H; i++) {
-        gray[i] = ((rgb[i] >> 5) & 0x3F) << 2;
+        uint8_t g = ((rgb[i] >> 5) & 0x3F) << 2;
+        gray[i] = g;
+        if (g < gmin) gmin = g;
+        if (g > gmax) gmax = g;
+        gsum += g;
     }
+    /* Diagnostic dump, stage 2 — MUST run BEFORE quirc_end(): this quirc
+     * port aliases q->pixels to q->image (QUIRC_PIXEL_ALIAS_IMAGE=1) and
+     * quirc_end() overwrites the image in place with the binarized region
+     * map — dumping after would capture that map, not the input image. */
+    if (s_dump_gray_pending) {
+        s_dump_gray_pending = false;
+        FILE *fp = fopen("/sdcard/qr_gray.pgm", "wb");
+        if (fp) {
+            fprintf(fp, "P5\n%d %d\n255\n", QR_OUT_W, QR_OUT_H);
+            fwrite(gray, 1, QR_OUT_W * QR_OUT_H, fp);
+            fclose(fp);
+            printf("QR: dumped gray image (quirc input) to /sdcard/qr_gray.pgm\n");
+        }
+    }
+
     quirc_end(s_quirc);
+    s_gray_min = gmin;
+    s_gray_max = gmax;
+    s_gray_sum = gsum;
     int64_t t2 = esp_timer_get_time();
 
     int count = quirc_count(s_quirc);
-    printf("QR: found %d code(s) [ppa %lld ms, gray %lld ms, quirc %lld ms]\n",
-           count, (t1 - t0) / 1000, (t2 - t1) / 1000, (esp_timer_get_time() - t2) / 1000);
+    bool inverted_try = false;
 
+    /* Inverted (white-on-black) QR codes are common (dark-mode generator
+     * apps). quirc only finds black-on-white, so retry with the image
+     * inverted. quirc_end() destroyed q->image in place (pixels alias the
+     * image buffer in this port), so the image must be RE-FILLED first. */
+    if (count == 0) {
+        gray = quirc_begin(s_quirc, NULL, NULL);
+        for (int i = 0; i < QR_OUT_W * QR_OUT_H; i++) {
+            gray[i] = (uint8_t)(255 - (((rgb[i] >> 5) & 0x3F) << 2));
+        }
+        quirc_end(s_quirc);
+        count = quirc_count(s_quirc);
+        inverted_try = true;
+    }
+
+    /* While aiming, throttle the not-found chatter to ~1Hz (printf is not
+     * affected by log_level) */
+    bool printed = false;
+    if (count > 0 || (esp_timer_get_time() - s_last_print_us) > 1000000) {
+        printf("QR: found %d code(s)%s [ppa %lld ms, gray %lld ms, quirc %lld ms] "
+               "gray min=%lu max=%lu mean=%llu\n",
+               count, inverted_try ? " (inverted)" : "",
+               (t1 - t0) / 1000, (t2 - t1) / 1000,
+               (esp_timer_get_time() - t2) / 1000,
+               (unsigned long)s_gray_min, (unsigned long)s_gray_max,
+               s_gray_sum / (QR_OUT_W * QR_OUT_H));
+        s_last_print_us = esp_timer_get_time();
+        printed = true;
+    }
+
+    /* quirc_code (~3.9KB bitmap) + quirc_data (~8.9KB payload buffer) as
+     * stack locals would blow even a 16KB task stack — the compiler frames
+     * the whole function at entry. Static is safe: single-threaded task,
+     * one decode at a time. */
+    static struct quirc_code s_code;
+    static struct quirc_data s_data;
+    bool any_success = false;
     for (int i = 0; i < count; i++) {
-        struct quirc_code code;
-        struct quirc_data data;
-        quirc_extract(s_quirc, i, &code);
-        quirc_decode_error_t err = quirc_decode(&code, &data);
+        quirc_extract(s_quirc, i, &s_code);
+        quirc_decode_error_t err = quirc_decode(&s_code, &s_data);
         if (err == QUIRC_SUCCESS) {
-            printf("QR[%d] version=%d payload=\"%s\"\n", i, data.version, data.payload);
+            printf("QR[%d] version=%d payload=\"%s\"\n", i, s_data.version, s_data.payload);
+
+            /* WiFi config QR: parse and connect (same path as the
+             * 'wifi connect' console command — NVS + auto-connect) */
+            char ssid[33] = {0};
+            char pass[65] = {0};
+            if (wifi_payload_parse((const char *)s_data.payload,
+                                   ssid, sizeof(ssid), pass, sizeof(pass))) {
+                printf("QR: WiFi config detected — connecting to \"%s\"...\n", ssid);
+                esp_err_t ret = app_wifi_connect(ssid, pass);
+                if (ret == ESP_OK) {
+                    char ip[16];
+                    app_wifi_get_ip(ip, sizeof(ip));
+                    printf("QR: connected! IP: %s (saved to NVS, auto-connects next time)\n", ip);
+                } else {
+                    printf("QR: connect failed: %s (use 'wifi connect' to retry)\n",
+                           esp_err_to_name(ret));
+                }
+            }
+            any_success = true;
+            break;   /* one code is enough */
         } else {
             printf("QR[%d] decode failed: %s\n", i, quirc_strerror(err));
         }
     }
-    if (count == 0) {
+    if (printed && count == 0) {
         printf("QR: nothing detected — make the code fill a large part of the frame\n");
+    }
+    if (any_success) {
+        printf("QR: decoded, auto-disarmed (re-arm with 'qr')\n");
+        s_armed = false;
     }
 }
 
@@ -205,6 +374,12 @@ static void qr_task(void *arg)
 
         app_frame_t *f;
         while ((f = take_slot()) != NULL) {
+            if (!s_armed) {
+                /* Disarmed mid-stream (auto-disarm on success): skip the
+                 * frames still sitting in the slot without decoding */
+                app_frame_release(f);
+                continue;
+            }
             decode_frame(f);
         }
     }
@@ -212,13 +387,39 @@ static void qr_task(void *arg)
 
 /*--------------- public API ---------------*/
 
-void app_qr_trigger_once(void)
+bool app_qr_trigger_once(void)
 {
+    /* Strict availability rule: QR listens only while the preview main
+     * path is alive — the camera must be visible (VIDEO MODE page) and
+     * no recording may be running (the router disables QR by policy). */
+    if (ui_extra_get_current_page() != UI_PAGE_VIDEO_MODE) {
+        ESP_LOGW(TAG, "arm failed: camera not visible on this page (open VIDEO MODE)");
+        return false;
+    }
+    if (app_video_record_is_recording()) {
+        ESP_LOGW(TAG, "arm failed: recording in progress");
+        return false;
+    }
     if (qr_lazy_init() != ESP_OK) {
         ESP_LOGE(TAG, "QR init failed, not armed");
-        return;
+        return false;
     }
     s_armed = true;
+    return true;
+}
+
+void app_qr_disarm(void)
+{
+    s_armed = false;
+}
+
+bool app_qr_trigger_dump(void)
+{
+    if (!app_qr_trigger_once()) {
+        return false;
+    }
+    s_dump_pending = true;
+    return true;
 }
 
 bool app_qr_is_armed(void)

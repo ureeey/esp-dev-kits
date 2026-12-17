@@ -2,6 +2,7 @@
 #define APP_VIDEO_RECORD_H
 
 #include "app_frame.h"
+#include "app_video_stream.h"   /* photo_resolution_t */
 
 /**
  * @brief Initialize video recording module

@@ -231,11 +231,6 @@ esp_err_t app_video_stream_init(i2c_master_bus_handle_t i2c_handle)
         goto cleanup;
     }
 
-    /* esp_video force-sets the "ISP" tag to DEBUG at pipeline init. With
-     * CONFIG_LOG_MAXIMUM_LEVEL=VERBOSE its per-frame AE/AWB/histogram dump
-     * then compiles in and floods the console at 25Hz — pin it back down. */
-    esp_log_level_set("ISP", ESP_LOG_WARN);
-
     // Load camera settings
     ret = app_storage_load_camera_settings(&loaded_contrast, &loaded_saturation, 
                                           &loaded_brightness, &loaded_hue);
@@ -396,12 +391,19 @@ static bool camera_video_frame_operation(uint8_t *camera_buf, uint8_t camera_buf
             app_preview_push(f);
         }
     } else {
-        /* Preview branch = main path when idle */
-        app_frame_add_ref(f);
-        app_preview_push(f);
+        /* Preview branch = main path, but only on pages where the camera is
+         * actually visible (VIDEO MODE; the main menu and info pages cover
+         * the canvas with opaque backdrops). Elsewhere the frame goes back
+         * immediately — the "neither recording nor preview" state. */
+        ui_page_t page = ui_extra_get_current_page();
+        if (page == UI_PAGE_VIDEO_MODE) {
+            app_frame_add_ref(f);
+            app_preview_push(f);
+        }
 
-        /* QR branch: only while armed; recording disables it by policy */
-        if (app_qr_is_armed()) {
+        /* QR branch: strict rule — listens only while the preview main
+         * path is alive (armed AND on VIDEO MODE, never while recording) */
+        if (app_qr_is_armed() && page == UI_PAGE_VIDEO_MODE) {
             app_frame_add_ref(f);
             app_qr_push(f);
         }

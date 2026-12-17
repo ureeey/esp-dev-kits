@@ -255,9 +255,33 @@ static int cmd_ble(int argc, char **argv)
 /*--------------- command: qr ---------------*/
 static int cmd_qr(int argc, char **argv)
 {
-    app_qr_trigger_once();
+    if (!app_qr_trigger_once()) {
+        printf("QR: arm failed — open the VIDEO MODE page first (and stop recording)\n");
+        return 1;
+    }
     printf("QR: capture armed — the next camera frame will be decoded\n");
-    printf("    (camera runs from boot; point the code at the lens)\n");
+    printf("    (point the code at the lens; 'qr-stop' to disarm)\n");
+    return 0;
+}
+
+/*--------------- command: qr-stop ---------------*/
+static int cmd_qr_stop(int argc, char **argv)
+{
+    app_qr_disarm();
+    printf("QR: disarmed\n");
+    return 0;
+}
+
+/*--------------- command: qr-dump ---------------*/
+static int cmd_qr_dump(int argc, char **argv)
+{
+    if (!app_qr_trigger_dump()) {
+        printf("QR: arm failed — open the VIDEO MODE page first (and stop recording)\n");
+        return 1;
+    }
+    printf("QR: armed with dump — aim the code; three files will be written\n");
+    printf("    to /sdcard: qr_pre.yuv420 (pre-PPA), qr_post.rgb565 (PPA out),\n");
+    printf("    qr_gray.pgm (quirc input)\n");
     return 0;
 }
 
@@ -316,6 +340,18 @@ static const esp_console_cmd_t s_console_cmds[] = {
         .help = "Decode the QR code in the next camera frame (needs VIDEO MODE page)",
         .hint = NULL,
         .func = &cmd_qr,
+    },
+    {
+        .command = "qr-stop",
+        .help = "Disarm QR decode",
+        .hint = NULL,
+        .func = &cmd_qr_stop,
+    },
+    {
+        .command = "qr-dump",
+        .help = "Arm QR and dump the gray image quirc sees to /sdcard/qr_dump.pgm",
+        .hint = NULL,
+        .func = &cmd_qr_dump,
     },
 };
 

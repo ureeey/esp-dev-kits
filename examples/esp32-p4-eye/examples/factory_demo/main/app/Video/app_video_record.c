@@ -36,6 +36,7 @@
 #include "app_video_utils.h"
 #include "app_video_record.h"
 #include "app_frame.h"
+#include "app_temp.h"
 
 /* Constants */
 #ifndef ALIGN_UP   /* i2c_master.h (via app_video.h) defines it too */
@@ -95,6 +96,7 @@ typedef struct {
     uint32_t actual_fps;                // Actual measured FPS (x100 for precision)
     int32_t dynamic_audio_offset;       // Dynamic audio offset in ms
     audio_quality_t audio_quality;      // Audio quality monitoring
+    int session_id;                     // Session number N (recipe_N.*), chosen at start
 } recorder_ctx_t;
 
 /* Static variables */
@@ -112,7 +114,8 @@ static recorder_ctx_t recorder_ctx = {
     .last_frame_time = 0,
     .actual_fps = 1500,  // Initial estimate: 15 fps (x100)
     .dynamic_audio_offset = 0,
-    .audio_quality = {0}
+    .audio_quality = {0},
+    .session_id = -1
 };
 
 static size_t data_cache_line_size = 0;
@@ -172,6 +175,7 @@ static volatile bool     s_audio_running = false; /* a run is in progress */
 static esp_err_t init_mp4_muxer(uint32_t width, uint32_t height, uint8_t *spec_info, int spec_info_len);
 static esp_err_t deinit_mp4_muxer(void);
 static int get_next_file_number(const char *dir_path);
+static int alloc_session_id(void);
 static int file_pattern_cb(char *file_name, int len, int slice_idx);
 static void audio_capture_encode_task(void *pvParameters);
 static void encode_task(void *arg);
@@ -371,6 +375,10 @@ esp_err_t app_video_stream_start_recording(void)
     recorder_ctx.dynamic_audio_offset = 0;  // Reset dynamic audio offset
     memset(&recorder_ctx.audio_quality, 0, sizeof(audio_quality_t));  // Reset audio quality stats
 
+    /* Pick the session number now so the temperature log and meta written
+     * alongside share the same recipe_<N> as the MP4. */
+    recorder_ctx.session_id = alloc_session_id();
+
     // Set recording flag
     recorder_ctx.recording = true;
     recorder_ctx.start_time = esp_timer_get_time() / 1000;
@@ -432,6 +440,12 @@ esp_err_t app_video_stream_start_recording(void)
     }
     s_audio_running = true;
     xTaskNotifyGive(recorder_ctx.audio_capture_task_handle);
+
+    /* Start the 1 Hz temperature log for this session (same time base as
+     * the video PTS: recorder_ctx.start_time). */
+    if (recorder_ctx.session_id >= 0) {
+        app_temp_session_start(recorder_ctx.session_id, recorder_ctx.start_time);
+    }
 
     return ret;
 }
@@ -517,7 +531,12 @@ esp_err_t app_video_stream_stop_recording(void)
         vSemaphoreDelete(recorder_ctx.recording_mutex);
         recorder_ctx.recording_mutex = NULL;
     }
-    
+
+    /* Close the session's temperature log + meta.json (no-op if the
+     * session never started); the temp task finishes the file work. */
+    app_temp_session_stop();
+    recorder_ctx.session_id = -1;
+
     ESP_LOGI(TAG, "Recording stopped");
 
     return ret;
@@ -646,8 +665,30 @@ static int get_next_file_number(const char *dir_path)
 }
 
 /**
+ * @brief Ensure the save directory exists and return the next session number
+ *
+ * @return Next available session number (recipe_<N>), or -1 on error
+ */
+static int alloc_session_id(void)
+{
+    char dir_path[64];
+    snprintf(dir_path, sizeof(dir_path), "%s/esp32_p4_mp4_save", BSP_SD_MOUNT_POINT);
+
+    struct stat st;
+    if (stat(dir_path, &st) != 0) {
+        if (mkdir(dir_path, 0755) != 0) {
+            ESP_LOGE(TAG, "Failed to create directory: %s", dir_path);
+            return -1;
+        }
+        ESP_LOGI(TAG, "Created directory: %s", dir_path);
+    }
+
+    return get_next_file_number(dir_path);
+}
+
+/**
  * @brief File name pattern callback function for MP4 muxer
- * 
+ *
  * @param file_name Buffer to store the generated file name
  * @param len Buffer length
  * @param slice_idx Slice index
@@ -655,27 +696,22 @@ static int get_next_file_number(const char *dir_path)
  */
 static int file_pattern_cb(char *file_name, int len, int slice_idx)
 {
-    // Ensure directory exists
-    char dir_path[64];
-    snprintf(dir_path, sizeof(dir_path), "%s/esp32_p4_mp4_save", BSP_SD_MOUNT_POINT);
-    
-    struct stat st;
-    if (stat(dir_path, &st) != 0) {
-        // Directory doesn't exist, create it
-        if (mkdir(dir_path, 0755) != 0) {
-            ESP_LOGE(TAG, "Failed to create directory: %s", dir_path);
+    /* Session number is chosen once at recording start (alloc_session_id)
+     * so recipe_<N>.mp4 and recipe_<N>.temp.csv share the same N. Later
+     * slices (if any) keep incrementing like the old directory scan did. */
+    int base = recorder_ctx.session_id;
+    if (base < 0) {
+        base = alloc_session_id();
+        if (base < 0) {
             return -1;
         }
-        ESP_LOGI(TAG, "Created directory: %s", dir_path);
     }
-    
-    // Get the next available file number
-    int file_num = get_next_file_number(dir_path);
-    
+    int file_num = base + (slice_idx > 0 ? slice_idx : 0);
+
     // Generate filename (session prefix "recipe_")
     snprintf(file_name, len, "%s/esp32_p4_mp4_save/recipe_%d.mp4",
              BSP_SD_MOUNT_POINT, file_num);
-    
+
     ESP_LOGI(TAG, "Creating file: %s", file_name);
     return 0;
 }

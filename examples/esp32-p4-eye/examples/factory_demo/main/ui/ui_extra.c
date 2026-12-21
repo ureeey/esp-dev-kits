@@ -34,6 +34,7 @@
 #include "app_wifi.h"
 #include "app_ble.h"
 #include "app_qr.h"
+#include "app_temp.h"
 
 #include "esp_app_desc.h"
 
@@ -92,7 +93,15 @@ static TaskHandle_t ble_scan_task_handle = NULL;
 static StackType_t *ble_scan_stack = NULL;    // PSRAM, allocated once
 static StaticTask_t ble_scan_tcb;
 
-static lv_obj_t *placeholder_label = NULL;    // RECIPE / TEMP / WEIGHT
+static lv_obj_t *placeholder_label = NULL;    // RECIPE / WEIGHT
+
+/* TEMP page: title + big fixed-cell temperature value + status line.
+ * 10 cells fit the longest value ("-1023.75 C" is 9). */
+#define TEMP_PAGE_CELLS   10
+static lv_obj_t *temp_title_label = NULL;
+static lv_obj_t *temp_value_cont = NULL;
+static lv_obj_t *temp_value_cells[TEMP_PAGE_CELLS];
+static lv_obj_t *temp_status_label = NULL;
 
 /* Main page WiFi status chip (bottom center): symbol icon + SSID text.
  * Same black icon in both states; not-connected adds a diagonal slash.
@@ -215,6 +224,36 @@ static void ui_extra_update_video_info_label(void)
 }
 
 /**
+ * @brief Update the TEMP page from the latest MAX6675 reading snapshot
+ */
+static void ui_extra_update_temp_page(void)
+{
+    if (temp_value_cont == NULL) {
+        return;
+    }
+    app_temp_reading_t r;
+    bool have = app_temp_get_reading(&r);
+    char val[24];
+    const char *status;
+
+    if (!have) {
+        snprintf(val, sizeof(val), "---");
+        status = "MAX6675";
+    } else if (!r.valid) {
+        snprintf(val, sizeof(val), "---");
+        status = "no response";
+    } else if (r.open_fault) {
+        snprintf(val, sizeof(val), "--.-- C");
+        status = "OPEN thermocouple";
+    } else {
+        snprintf(val, sizeof(val), "%.2f C", (double)r.temp_c);
+        status = "MAX6675";
+    }
+    ui_extra_set_fixed_text(temp_value_cells, TEMP_PAGE_CELLS, val);
+    lv_label_set_text(temp_status_label, status);
+}
+
+/**
  * @brief 1 Hz UI timer: refreshes the main page uptime clock on every
  *        second change and the video page actual-fps text
  */
@@ -232,6 +271,16 @@ static void ui_extra_clock_timer_cb(lv_timer_t *timer)
 
     ui_extra_update_video_info_label();
     ui_extra_update_wifi_status();
+}
+
+/**
+ * @brief 4 Hz UI timer for the TEMP page (only refreshes while shown)
+ */
+static void ui_extra_temp_timer_cb(lv_timer_t *timer)
+{
+    if (current_page == UI_PAGE_TEMP) {
+        ui_extra_update_temp_page();
+    }
 }
 
 static const char *wifi_level_str(int rssi)
@@ -1167,6 +1216,17 @@ void ui_extra_clear_page(void)
     if (ble_page_label != NULL) {
         lv_obj_add_flag(ble_page_label, LV_OBJ_FLAG_HIDDEN);
     }
+
+    // Hide TEMP page elements if they exist
+    if (temp_title_label != NULL) {
+        lv_obj_add_flag(temp_title_label, LV_OBJ_FLAG_HIDDEN);
+    }
+    if (temp_value_cont != NULL) {
+        lv_obj_add_flag(temp_value_cont, LV_OBJ_FLAG_HIDDEN);
+    }
+    if (temp_status_label != NULL) {
+        lv_obj_add_flag(temp_status_label, LV_OBJ_FLAG_HIDDEN);
+    }
 }
 
 /**
@@ -1252,12 +1312,57 @@ static void ui_extra_redirect_to_all_in_one_page(void)
 }
 
 /**
- * @brief Redirect to TEMP page (reserved)
+ * @brief Redirect to TEMP page: live MAX6675 temperature readout
  */
 static void ui_extra_redirect_to_temp_page(void)
 {
     current_page = UI_PAGE_TEMP;
-    ui_extra_show_placeholder_page("TEMP");
+
+    ui_extra_clear_page();
+
+    if (temp_value_cont == NULL) {
+        temp_title_label = lv_label_create(ui_ScreenCamera);
+        lv_obj_set_style_text_font(temp_title_label, &lv_font_montserrat_16, 0);
+        lv_obj_set_style_text_color(temp_title_label, lv_color_hex(0x000000), 0);
+        lv_obj_set_style_bg_color(temp_title_label, lv_color_hex(0xFFFFFF), 0);
+        lv_obj_set_style_bg_opa(temp_title_label, LV_OPA_80, 0);
+        lv_obj_set_style_pad_left(temp_title_label, 10, 0);
+        lv_obj_set_style_pad_right(temp_title_label, 10, 0);
+        lv_obj_set_style_pad_top(temp_title_label, 4, 0);
+        lv_obj_set_style_pad_bottom(temp_title_label, 4, 0);
+        lv_obj_set_style_radius(temp_title_label, 6, 0);
+        lv_label_set_text(temp_title_label, "TEMP");
+        lv_obj_align(temp_title_label, LV_ALIGN_CENTER, 0, -52);
+
+        /* Big value in fixed-width cells: montserrat is proportional, so a
+         * plain label wiggles as digits change. ASCII only ("C"): the cell
+         * blitter works one byte per cell (degree sign is 2 bytes UTF-8). */
+        temp_value_cont = ui_extra_create_fixed_text(ui_ScreenCamera, &lv_font_montserrat_24,
+                                                     "0123456789.- C", 6,
+                                                     temp_value_cells, TEMP_PAGE_CELLS);
+        lv_obj_align(temp_value_cont, LV_ALIGN_CENTER, 0, 0);
+
+        temp_status_label = lv_label_create(ui_ScreenCamera);
+        lv_obj_set_style_text_font(temp_status_label, &lv_font_montserrat_16, 0);
+        lv_obj_set_style_text_color(temp_status_label, lv_color_hex(0x000000), 0);
+        lv_obj_set_style_bg_color(temp_status_label, lv_color_hex(0xFFFFFF), 0);
+        lv_obj_set_style_bg_opa(temp_status_label, LV_OPA_80, 0);
+        lv_obj_set_style_pad_left(temp_status_label, 10, 0);
+        lv_obj_set_style_pad_right(temp_status_label, 10, 0);
+        lv_obj_set_style_pad_top(temp_status_label, 4, 0);
+        lv_obj_set_style_pad_bottom(temp_status_label, 4, 0);
+        lv_obj_set_style_radius(temp_status_label, 6, 0);
+        lv_label_set_text(temp_status_label, "MAX6675");
+        lv_obj_align(temp_status_label, LV_ALIGN_CENTER, 0, 52);
+    }
+
+    lv_obj_clear_flag(temp_title_label, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_clear_flag(temp_value_cont, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_clear_flag(temp_status_label, LV_OBJ_FLAG_HIDDEN);
+    if (main_bg != NULL) {
+        lv_obj_clear_flag(main_bg, LV_OBJ_FLAG_HIDDEN);   // info page: gray backdrop
+    }
+    ui_extra_update_temp_page();
 }
 
 /**
@@ -2608,6 +2713,9 @@ void ui_extra_init(void)
 
     /* 1 Hz UI timer: uptime clock + video info label */
     lv_timer_create(ui_extra_clock_timer_cb, 1000, NULL);
+
+    /* 4 Hz UI timer: TEMP page temperature readout */
+    lv_timer_create(ui_extra_temp_timer_cb, 250, NULL);
 
     // Redirect to the main page
     ui_extra_goto_page(UI_PAGE_MAIN);

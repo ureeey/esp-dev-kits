@@ -9,6 +9,7 @@
  *   tasks      FreeRTOS task list
  *   log_level  Set log level: log_level <tag|*> <N|E|W|I|D|V>
  *   sd         SD card mount status
+ *   temp       Print the latest MAX6675 temperature reading
  *   sample     Write sample temp/weight/meta session files (zip packaging test)
  *   wifi       WiFi scan (placeholder, filled in with esp-hosted work)
  */
@@ -24,6 +25,7 @@
 #include "esp_system.h"
 #include "esp_app_desc.h"
 #include "esp_heap_caps.h"
+#include "esp_timer.h"
 
 #include "argtable3/argtable3.h"
 #include "freertos/FreeRTOS.h"
@@ -35,6 +37,7 @@
 #include "app_wifi.h"
 #include "app_ble.h"
 #include "app_qr.h"
+#include "app_temp.h"
 
 static const char *TAG = "app_console";
 
@@ -136,6 +139,25 @@ static int cmd_sd(int argc, char **argv)
     }
     closedir(dir);
     printf("SD card: mounted at /sdcard\n");
+    return 0;
+}
+
+/*--------------- command: temp ---------------*/
+static int cmd_temp(int argc, char **argv)
+{
+    app_temp_reading_t r;
+    if (!app_temp_get_reading(&r)) {
+        printf("Temp: no sample yet (still powering up?)\n");
+        return 0;
+    }
+    int age_ms = (int)(esp_timer_get_time() / 1000 - r.sample_ms);
+    if (!r.valid) {
+        printf("Temp: no response (raw=0x%04x), sampled %d ms ago\n", r.raw, age_ms);
+    } else if (r.open_fault) {
+        printf("Temp: OPEN thermocouple (raw=0x%04x), sampled %d ms ago\n", r.raw, age_ms);
+    } else {
+        printf("Temp: %.2f C (raw=0x%04x), sampled %d ms ago\n", (double)r.temp_c, r.raw, age_ms);
+    }
     return 0;
 }
 
@@ -460,6 +482,12 @@ static const esp_console_cmd_t s_console_cmds[] = {
         .help = "Print SD card mount status",
         .hint = NULL,
         .func = &cmd_sd,
+    },
+    {
+        .command = "temp",
+        .help = "Print the latest MAX6675 temperature reading",
+        .hint = NULL,
+        .func = &cmd_temp,
     },
     {
         .command = "sample",

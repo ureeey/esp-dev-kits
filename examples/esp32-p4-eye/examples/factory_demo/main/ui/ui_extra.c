@@ -95,11 +95,13 @@ static StaticTask_t ble_scan_tcb;
 static lv_obj_t *placeholder_label = NULL;    // RECIPE / TEMP / WEIGHT
 
 /* Main page WiFi status chip (bottom center): symbol icon + SSID text.
- * Same black icon in both states; not-connected adds a diagonal slash. */
+ * Same black icon in both states; not-connected adds a diagonal slash.
+ * One row below it sits the IP line (LAN file browser address). */
 static lv_obj_t *wifi_status_cont = NULL;
 static lv_obj_t *wifi_status_icon = NULL;
 static lv_obj_t *wifi_status_slash = NULL;
 static lv_obj_t *wifi_status_name = NULL;
+static lv_obj_t *wifi_status_ip = NULL;
 
 /* Defined in the Page Management section; the 1 Hz timer above uses them */
 static void ui_extra_create_wifi_status(void);
@@ -1003,7 +1005,8 @@ static void ui_extra_create_wifi_status(void)
     lv_obj_set_flex_align(wifi_status_cont, LV_FLEX_ALIGN_CENTER,
                           LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
     lv_obj_set_size(wifi_status_cont, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
-    lv_obj_align(wifi_status_cont, LV_ALIGN_BOTTOM_MID, 0, -4);
+    /* One row up: the row below (y=-6) now holds the IP line */
+    lv_obj_align(wifi_status_cont, LV_ALIGN_BOTTOM_MID, 0, -36);
 
     wifi_status_icon = lv_label_create(wifi_status_cont);
     lv_obj_set_style_text_font(wifi_status_icon, &lv_font_montserrat_20, 0);
@@ -1032,6 +1035,18 @@ static void ui_extra_create_wifi_status(void)
     lv_obj_set_style_text_font(wifi_status_name, &lv_font_montserrat_20, 0);
     lv_obj_set_style_text_color(wifi_status_name, lv_color_hex(0x000000), 0);
     lv_label_set_text(wifi_status_name, "");
+
+    /* IP line below the chip (same translucent chip look): shows the LAN
+     * file browser address once WiFi is up, "IP: -" otherwise. */
+    wifi_status_ip = lv_label_create(ui_PanelCanvas);
+    lv_obj_set_style_text_font(wifi_status_ip, &lv_font_montserrat_16, 0);
+    lv_obj_set_style_text_color(wifi_status_ip, lv_color_hex(0x000000), 0);
+    lv_obj_set_style_bg_color(wifi_status_ip, lv_color_hex(0xFFFFFF), 0);
+    lv_obj_set_style_bg_opa(wifi_status_ip, LV_OPA_80, 0);
+    lv_obj_set_style_pad_all(wifi_status_ip, 4, 0);
+    lv_obj_set_style_radius(wifi_status_ip, 6, 0);
+    lv_obj_align(wifi_status_ip, LV_ALIGN_BOTTOM_MID, 0, -6);
+    lv_label_set_text(wifi_status_ip, "IP: -");
 }
 
 /**
@@ -1046,19 +1061,25 @@ static void ui_extra_update_wifi_status(void)
         return;
     }
 
-    if (!app_wifi_is_connected()) {
+    if (app_wifi_is_connected()) {
+        char ssid[33] = {0};
+        char shown[11] = {0};
+        app_wifi_get_ssid(ssid, sizeof(ssid));
+        ui_extra_sanitize_ssid(ssid, shown, sizeof(shown));
+        lv_obj_add_flag(wifi_status_slash, LV_OBJ_FLAG_HIDDEN);
+        lv_label_set_text(wifi_status_name, shown);
+    } else {
         /* Icon stays black in both states — the slash is the signal */
         lv_obj_clear_flag(wifi_status_slash, LV_OBJ_FLAG_HIDDEN);
         lv_label_set_text(wifi_status_name, "");
-        return;
     }
 
-    char ssid[33] = {0};
-    char shown[11] = {0};
-    app_wifi_get_ssid(ssid, sizeof(ssid));
-    ui_extra_sanitize_ssid(ssid, shown, sizeof(shown));
-    lv_obj_add_flag(wifi_status_slash, LV_OBJ_FLAG_HIDDEN);
-    lv_label_set_text(wifi_status_name, shown);
+    /* IP line: "-" while disconnected, browser address once connected */
+    char ip[32];
+    char ip_line[40];
+    app_wifi_get_ip(ip, sizeof(ip));
+    snprintf(ip_line, sizeof(ip_line), "IP: %s", ip);
+    lv_label_set_text(wifi_status_ip, ip_line);
 }
 
 /**
@@ -1138,6 +1159,9 @@ void ui_extra_clear_page(void)
     if (wifi_status_cont != NULL) {
         lv_obj_add_flag(wifi_status_cont, LV_OBJ_FLAG_HIDDEN);
     }
+    if (wifi_status_ip != NULL) {
+        lv_obj_add_flag(wifi_status_ip, LV_OBJ_FLAG_HIDDEN);
+    }
 
     // Hide BLE page label if it exists
     if (ble_page_label != NULL) {
@@ -1179,9 +1203,10 @@ static void ui_extra_redirect_to_main_page(void)
         lv_obj_clear_flag(clock_cont, LV_OBJ_FLAG_HIDDEN);
     }
 
-    /* WiFi status chip (bottom center): icon + connected SSID */
+    /* WiFi status chip (bottom center): icon + connected SSID, IP line below */
     ui_extra_create_wifi_status();
     lv_obj_clear_flag(wifi_status_cont, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_clear_flag(wifi_status_ip, LV_OBJ_FLAG_HIDDEN);
     ui_extra_update_wifi_status();
 
     _ui_screen_change(&ui_ScreenCamera, LV_SCR_LOAD_ANIM_NONE, 0, 0, ui_ScreenCamera_screen_init);

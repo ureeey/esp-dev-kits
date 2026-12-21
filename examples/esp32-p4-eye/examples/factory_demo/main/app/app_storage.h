@@ -12,6 +12,19 @@
 esp_err_t app_storage_init(void);
 
 /**
+ * @brief Wait until the boot SD card enumeration has settled
+ *
+ * The SD check task gives the settle semaphore after its first pass
+ * (mount if the card is present + USB MSC init). Used by the WiFi boot
+ * bring-up so SDIO traffic starts only after boot SD enumeration on the
+ * shared SDMMC controller is done.
+ *
+ * @param timeout_ms Maximum wait in milliseconds
+ * @return true if settled within the timeout, false on timeout / not init
+ */
+bool app_storage_wait_boot_settled(uint32_t timeout_ms);
+
+/**
  * @brief Save application settings to NVS
  *
  * @param settings Pointer to settings structure

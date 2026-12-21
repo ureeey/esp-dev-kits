@@ -22,12 +22,14 @@ extern "C" {
 esp_err_t app_wifi_init(void);
 
 /**
- * @brief Boot-time auto-connect (call once from app_main, after storage)
+ * @brief Boot-time WiFi bring-up (call once from app_main, after storage)
  *
- * A worker waits 10 s (letting boot-time SD card enumeration finish on
- * the shared SDMMC controller), then — only if NVS holds stored
- * credentials — brings up the lazy esp-hosted link. STA_START then
- * auto-connects. No stored credentials = WiFi stays fully lazy.
+ * A worker waits for the boot SD enumeration to settle (app_storage),
+ * then ALWAYS brings up the WiFi stack (+ the web file server started
+ * with it, app_web): NVS credentials are used if present, otherwise a
+ * built-in default AP is tried (not saved to NVS). This keeps the full
+ * feature set pre-allocated at boot; if no AP is reachable it keeps
+ * retrying every 5 s in the background.
  */
 void app_wifi_boot_autoconnect(void);
 

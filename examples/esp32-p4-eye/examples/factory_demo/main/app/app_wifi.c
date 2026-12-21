@@ -5,10 +5,13 @@
  * configured via the official ESP32-P4-EYE board profile in esp_hosted Kconfig.
  *
  * Stage 0 (2026-12-15): connect + NVS credential storage + auto-connect.
- * 'wifi connect' stores credentials in NVS ("wifi_cfg"); the next time WiFi
- * is brought up (first use of the WiFi page / console command) the board
- * reconnects automatically. After an unexpected disconnect it retries every
- * 5 s; 'wifi forget' erases the credentials and stops the retry.
+ * WiFi is brought up at boot (app_wifi_boot_autoconnect, once the boot SD
+ * enumeration has settled) and stays up. Credentials come from NVS
+ * ("wifi_cfg", written by 'wifi connect' / QR config); with no stored
+ * credentials the built-in default AP is tried (not saved to NVS). After an
+ * unexpected disconnect it retries every 5 s; 'wifi forget' erases the
+ * credentials and stops the retry (and the default-AP fallback) for this
+ * boot.
  */
 
 #include <string.h>
@@ -21,12 +24,15 @@
 #include "esp_event.h"
 #include "esp_timer.h"
 #include "nvs_flash.h"
+#include "esp_heap_caps.h"
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/event_groups.h"
 
 #include "app_hosted.h"
+#include "app_storage.h"
+#include "app_web.h"
 #include "app_wifi.h"
 
 static const char *TAG = "app_wifi";
@@ -36,16 +42,20 @@ static const char *TAG = "app_wifi";
 #define APP_WIFI_NVS_PASS         "pass"
 #define APP_WIFI_CONN_TIMEOUT_MS  15000
 #define APP_WIFI_RETRY_MS         5000
-/* Boot auto-connect delay: the SDIO link shares the SDMMC controller with
- * the SD card slot — start WiFi only after boot-time SD enumeration has
- * settled (the SD check task mounts right after boot). */
-#define APP_WIFI_BOOT_DELAY_MS    10000
+/* Fallback AP when NVS holds no credentials: keeps the boot path identical
+ * (WiFi + lwIP + web server always initialized at boot, per the startup
+ * pre-allocation strategy). Never saved to NVS. */
+#define APP_WIFI_DEFAULT_SSID     "default"
+#define APP_WIFI_DEFAULT_PASS     "12345678"
 
 #define WIFI_EVT_GOT_IP            BIT0
 #define WIFI_EVT_DISCONNECT        BIT1
 
 static bool s_wifi_started = false;
 static bool s_connected = false;
+/* Default-AP fallback allowed; cleared by 'wifi forget' for this boot,
+ * restored on the next boot. */
+static bool s_allow_default = true;
 static char s_ip[16];
 static char s_ssid[33];   /* last connected SSID, for the UI status chip */
 static portMUX_TYPE s_ssid_lock = portMUX_INITIALIZER_UNLOCKED;
@@ -102,6 +112,38 @@ static esp_err_t wifi_nvs_erase(void)
     return ret;
 }
 
+/**
+ * @brief Resolve the credentials to connect with
+ *
+ * NVS credentials win; if NVS holds none, fall back to the built-in
+ * default AP (unless 'wifi forget' disabled it for this boot).
+ *
+ * @param[out] is_default  true if the returned pair is the default AP
+ * @return true if a credential pair was produced
+ */
+static bool wifi_resolve_credentials(char *ssid, size_t ssid_len,
+                                     char *pass, size_t pass_len,
+                                     bool *is_default)
+{
+    ssid[0] = '\0';
+    pass[0] = '\0';
+    if (wifi_nvs_load(ssid, ssid_len, pass, pass_len) == ESP_OK && ssid[0] != '\0') {
+        if (is_default) {
+            *is_default = false;
+        }
+        return true;
+    }
+    if (!s_allow_default) {
+        return false;
+    }
+    strlcpy(ssid, APP_WIFI_DEFAULT_SSID, ssid_len);
+    strlcpy(pass, APP_WIFI_DEFAULT_PASS, pass_len);
+    if (is_default) {
+        *is_default = true;
+    }
+    return true;
+}
+
 /*--------------- connect / reconnect ---------------*/
 
 static void wifi_set_config_and_connect(const char *ssid, const char *pass)
@@ -122,8 +164,9 @@ static void wifi_retry_timer_cb(void *arg)
 {
     char ssid[33] = {0};
     char pass[65] = {0};
+    bool is_default = false;
     if (s_connected ||
-        wifi_nvs_load(ssid, sizeof(ssid), pass, sizeof(pass)) != ESP_OK || ssid[0] == '\0') {
+        !wifi_resolve_credentials(ssid, sizeof(ssid), pass, sizeof(pass), &is_default)) {
         return;
     }
     ESP_LOGI(TAG, "Reconnecting to \"%s\"...", ssid);
@@ -136,12 +179,18 @@ static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, voi
 {
     if (base == WIFI_EVENT) {
         if (id == WIFI_EVENT_STA_START) {
-            /* Auto-connect with stored credentials. STA_START fires whenever
-             * the lazy esp-hosted link is brought up for the first time. */
+            /* Auto-connect: stored NVS credentials, else the built-in
+             * default AP. STA_START fires whenever the esp-hosted link is
+             * brought up (now always at boot). */
             char ssid[33] = {0};
             char pass[65] = {0};
-            if (wifi_nvs_load(ssid, sizeof(ssid), pass, sizeof(pass)) == ESP_OK && ssid[0] != '\0') {
-                ESP_LOGI(TAG, "Stored credentials found, auto-connecting to \"%s\"", ssid);
+            bool is_default = false;
+            if (wifi_resolve_credentials(ssid, sizeof(ssid), pass, sizeof(pass), &is_default)) {
+                if (is_default) {
+                    ESP_LOGI(TAG, "No stored credentials — trying default AP \"%s\"", ssid);
+                } else {
+                    ESP_LOGI(TAG, "Stored credentials found, auto-connecting to \"%s\"", ssid);
+                }
                 wifi_set_config_and_connect(ssid, pass);
             } else {
                 ESP_LOGI(TAG, "No stored credentials (use 'wifi connect <ssid> <password>')");
@@ -155,10 +204,12 @@ static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, voi
             portEXIT_CRITICAL(&s_ssid_lock);
             xEventGroupSetBits(s_wifi_evt, WIFI_EVT_DISCONNECT);
             ESP_LOGW(TAG, "Disconnected, reason=%d", d->reason);
-            /* Retry every 5 s while credentials exist; 'wifi forget' stops it */
+            /* Retry every 5 s while credentials exist (NVS or default);
+             * 'wifi forget' stops it */
             char ssid[33] = {0};
             char pass[65] = {0};
-            if (wifi_nvs_load(ssid, sizeof(ssid), pass, sizeof(pass)) == ESP_OK && ssid[0] != '\0') {
+            bool is_default = false;
+            if (wifi_resolve_credentials(ssid, sizeof(ssid), pass, sizeof(pass), &is_default)) {
                 esp_timer_start_once(s_retry_timer, APP_WIFI_RETRY_MS * 1000);
             }
         }
@@ -239,35 +290,47 @@ esp_err_t app_wifi_init(void)
     }
     ESP_LOGI(TAG, "WiFi STA started");
 
+    /* Web file server: standard order — start after the WiFi stack (and
+     * hence lwIP) is up. Runs even if STA is not associated yet; it becomes
+     * reachable as soon as an IP is obtained. Failure is non-fatal. */
+    esp_err_t web_ret = app_web_start();
+    if (web_ret != ESP_OK) {
+        ESP_LOGW(TAG, "Web server start failed: %s", esp_err_to_name(web_ret));
+    }
+
     return ESP_OK;
 }
 
 /*--------------- boot auto-connect ---------------*/
 
-/* One-shot worker: delay past boot SD enumeration, then connect if NVS
- * holds credentials. PSRAM stack (on-chip SRAM is tight after boot);
- * the task deletes itself afterwards, the static stack stays allocated. */
+/* One-shot worker: waits for the boot SD enumeration to settle (~1.3 s),
+ * then always brings up the WiFi stack (and the web server that starts
+ * with it) — NVS credentials if present, else the built-in default AP.
+ * PSRAM stack (on-chip SRAM is tight); the task deletes itself afterwards,
+ * the static stack stays allocated. */
 static StackType_t *s_boot_stack = NULL;
 static StaticTask_t s_boot_tcb;
 
 static void wifi_boot_task(void *arg)
 {
-    vTaskDelay(pdMS_TO_TICKS(APP_WIFI_BOOT_DELAY_MS));
-
-    char ssid[33] = {0};
-    char pass[65] = {0};
-    if (wifi_nvs_load(ssid, sizeof(ssid), pass, sizeof(pass)) != ESP_OK || ssid[0] == '\0') {
-        ESP_LOGI(TAG, "No stored credentials — WiFi stays lazy");
-        vTaskDelete(NULL);
-        return;
+    /* Avoid SDIO traffic while boot SD enumeration runs on the shared
+     * SDMMC controller. Timeout is a fallback so a broken SD check task
+     * never stalls WiFi. */
+    if (!app_storage_wait_boot_settled(5000)) {
+        ESP_LOGW(TAG, "SD settle wait timed out — bringing WiFi up anyway");
     }
 
-    ESP_LOGI(TAG, "Stored credentials found — connecting at boot");
+    /* Boot always initializes WiFi + web server: on-chip SRAM for the
+     * full feature set is allocated here (startup pre-allocation).
+     * STA_START auto-connects with NVS credentials or the default AP. */
     esp_err_t ret = app_wifi_init();
     if (ret != ESP_OK) {
         ESP_LOGW(TAG, "Boot WiFi bring-up failed: %s", esp_err_to_name(ret));
     }
-    /* STA_START auto-connects with the stored credentials */
+
+    ESP_LOGI(TAG, "SRAM budget (WiFi+web): internal free=%d largest=%d",
+             (int)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+             (int)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
 
     vTaskDelete(NULL);
 }
@@ -324,11 +387,14 @@ esp_err_t app_wifi_connect(const char *ssid, const char *pass)
 esp_err_t app_wifi_forget(void)
 {
     /* Erase first: the disconnect event then finds no credentials and
-     * does not arm the retry timer */
+     * does not arm the retry timer. Also disable the default-AP fallback
+     * for this boot ('wifi forget' = stop reconnecting; reboot restores
+     * the default fallback). */
     esp_err_t ret = wifi_nvs_erase();
     if (ret != ESP_OK) {
         return ret;
     }
+    s_allow_default = false;
     if (s_wifi_started) {
         esp_timer_stop(s_retry_timer);
         esp_wifi_disconnect();

@@ -88,3 +88,9 @@ CONFIG_BT_NIMBLE_MEM_ALLOC_MODE_EXTERNAL=y
 # esp-hosted debug logging (handshake troubleshooting)
 CONFIG_ESP_HOSTED_HOST_LOG_LEVEL_DEBUG=y
 CONFIG_ESP_HOSTED_HOST_DEBUG_STATS=y
+
+# LAN file browser (esp_http_server): modest header/URI buffers, 3 open
+# sockets at runtime (app_web.c). URI len 1024 fits a multi-file
+# /api/zip?names=... selection list. Pinned so sdkconfig stays reproducible.
+CONFIG_HTTPD_MAX_REQ_HDR_LEN=1024
+CONFIG_HTTPD_MAX_URI_LEN=1024

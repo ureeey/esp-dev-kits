@@ -26,6 +26,26 @@
 
 static const char *TAG = "main";
 
+/* Boot-time log filter: while s_boot_log_quiet is set, D/V-level log lines
+ * reaching the log vprintf hook are dropped. This silences components that
+ * raise their own tag during boot (esp_video's ISP forces DEBUG at pipeline
+ * init; its init-time prints happen synchronously inside esp_video_init, so
+ * an app-side level reset cannot catch them). CONFIG_LOG_MAXIMUM_LEVEL stays
+ * VERBOSE, so on-demand runtime debugging (log_level <tag> D/V) still works
+ * once the filter is removed at the end of app_main. */
+static vprintf_like_t s_orig_vprintf = NULL;
+static bool s_boot_log_quiet = true;
+
+static int boot_log_filter(const char *fmt, va_list args)
+{
+    /* D/V formats carry no ANSI color prefix: they start with "D (" / "V (" */
+    if (s_boot_log_quiet && fmt != NULL &&
+        (fmt[0] == 'D' || fmt[0] == 'V') && fmt[1] == ' ') {
+        return 0;
+    }
+    return s_orig_vprintf(fmt, args);
+}
+
 /* Boot reservation verdicts (set in app_main, logged at its end) */
 static esp_err_t s_reserve_ret = ESP_FAIL;
 static esp_err_t s_pcm_reserve_ret = ESP_FAIL;
@@ -33,6 +53,9 @@ static esp_err_t s_qr_reserve_ret = ESP_FAIL;
 
 void app_main(void)
 {
+    /* Suppress D/V-level boot logs until the sweep at the end of app_main */
+    s_orig_vprintf = esp_log_set_vprintf(boot_log_filter);
+
     // Initialize NVS
     ESP_LOGI(TAG, "Initialize NVS");
     esp_err_t ret = nvs_flash_init();
@@ -74,19 +97,19 @@ void app_main(void)
 
     /* Boot-time SRAM reservation (pre-allocation strategy): pin the H264
      * encoder (138KB internal reference band), the PCM encoder and the QR
-     * pipeline into the heap NOW, before WiFi brings its stack up 10 s
-     * later. The budget log at the end of app_main then tells at boot
+     * pipeline into the heap NOW, before the WiFi boot bring-up task
+     * allocates its stacks (it waits for the boot SD enumeration to
+     * settle). The budget log at the end of app_main then tells at boot
      * whether the full feature set fits — recording start/stop never
      * moves big blocks. */
     s_reserve_ret = app_video_record_boot_reserve();
     s_pcm_reserve_ret = app_video_record_boot_reserve_audio();
     s_qr_reserve_ret = app_qr_boot_init();
 
-    // Boot auto-connect: if NVS holds WiFi credentials, a worker brings up
-    // the esp-hosted SDIO link 10 s after boot (letting SD card enumeration
-    // settle on the shared SDMMC controller) and connects. Without stored
-    // credentials WiFi stays lazy (first use of the WiFi page / 'wifi'
-    // console command brings it up) — see app_wifi_init().
+    // Boot WiFi bring-up: a worker waits for the boot SD enumeration to
+    // settle (shared SDMMC controller), then ALWAYS brings up the WiFi
+    // stack (+ the web file server started with it): NVS credentials if
+    // present, else a built-in default AP — see app_wifi.c.
     app_wifi_boot_autoconnect();
 
     // Turn on the display backlight
@@ -110,8 +133,13 @@ void app_main(void)
      * back down here. */
     esp_log_level_set("*", ESP_LOG_INFO);
 
+    /* Boot is over: restore the default log output (D/V reachable again
+     * on demand via 'log_level <tag> D/V') */
+    s_boot_log_quiet = false;
+    esp_log_set_vprintf(s_orig_vprintf);
+
     /* Boot-time SRAM settlement: printed after every subsystem initialized
-     * (WiFi comes up 10 s later and consumes only small blocks). */
+     * (WiFi + web server come up right after, logged by app_wifi). */
     ESP_LOGI(TAG, "SRAM budget: internal free=%d largest=%d | H264=%s PCM=%s QR=%s",
              (int)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
              (int)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),

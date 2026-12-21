@@ -632,8 +632,8 @@ static int get_next_file_number(const char *dir_path)
     while ((entry = readdir(dir)) != NULL) {
         if (entry->d_type == DT_REG) {  // Regular file
             int file_num;
-            // Try to parse file number from "mp4_X.mp4" format
-            if (sscanf(entry->d_name, "mp4_%d.mp4", &file_num) == 1) {
+            // Try to parse file number from "recipe_X.mp4" format
+            if (sscanf(entry->d_name, "recipe_%d.mp4", &file_num) == 1) {
                 if (file_num > max_num) {
                     max_num = file_num;
                 }
@@ -672,8 +672,8 @@ static int file_pattern_cb(char *file_name, int len, int slice_idx)
     // Get the next available file number
     int file_num = get_next_file_number(dir_path);
     
-    // Generate filename with new format
-    snprintf(file_name, len, "%s/esp32_p4_mp4_save/mp4_%d.mp4", 
+    // Generate filename (session prefix "recipe_")
+    snprintf(file_name, len, "%s/esp32_p4_mp4_save/recipe_%d.mp4",
              BSP_SD_MOUNT_POINT, file_num);
     
     ESP_LOGI(TAG, "Creating file: %s", file_name);

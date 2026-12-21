@@ -1,8 +1,13 @@
 #include <stdio.h>
-#include <dirent.h> 
+#include <dirent.h>
 #include <fcntl.h>
 #include <string.h>
 #include <sys/stat.h>
+
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "freertos/semphr.h"
+
 #include "esp_log.h"
 #include "esp_sleep.h"
 #include "esp_timer.h"
@@ -39,6 +44,8 @@ static const char *TAG = "app_storage";
 static uint8_t s_pdrv = 0;
 static int s_disk_block_size = 0;
 static bool ejected[LOGICAL_DISK_NUM] = {true};
+/* Given once after the SD check task's first pass (boot SD enumeration done) */
+static SemaphoreHandle_t s_boot_settled = NULL;
 
 /* Forward declarations for static functions */
 static void app_storage_check_sd_card_task(void *pvParameters);
@@ -381,6 +388,7 @@ static void app_storage_check_sd_card_task(void *pvParameters)
     bsp_sdcard_detect_init();
     bool is_sd_card_mounted = false;
     bool usb_msc_initialized = false;
+    bool first_pass = true;
 
     while(1) {
         bool current_is_sd_card_mounted = bsp_sdcard_is_present();
@@ -416,6 +424,16 @@ static void app_storage_check_sd_card_task(void *pvParameters)
             }
         }
 
+        if (first_pass) {
+            /* Boot enumeration done (mount + USB MSC init): wake the WiFi
+             * boot bring-up, which waits for this before touching the
+             * shared SDMMC controller via SDIO. */
+            first_pass = false;
+            if (s_boot_settled != NULL) {
+                xSemaphoreGive(s_boot_settled);
+            }
+        }
+
         vTaskDelay(pdMS_TO_TICKS(500));
     }
 
@@ -430,10 +448,16 @@ static StaticTask_t s_sd_check_tcb;
  * @brief Initialize storage subsystem
  */
 esp_err_t app_storage_init(void) {
+    if (s_boot_settled == NULL) {
+        s_boot_settled = xSemaphoreCreateBinary();
+    }
     s_sd_check_stack = heap_caps_malloc(1024 * 6,
                                         MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (s_sd_check_stack == NULL) {
         ESP_LOGE(TAG, "No PSRAM for SD check task stack");
+        if (s_boot_settled != NULL) {
+            xSemaphoreGive(s_boot_settled);   /* nothing to wait for */
+        }
         return ESP_OK;   /* keep the old silent-failure semantics */
     }
     TaskHandle_t t = xTaskCreateStatic(app_storage_check_sd_card_task,
@@ -442,9 +466,20 @@ esp_err_t app_storage_init(void) {
                                        NULL, 5, s_sd_check_stack, &s_sd_check_tcb);
     if (t == NULL) {
         ESP_LOGE(TAG, "Failed to create SD check task");
+        if (s_boot_settled != NULL) {
+            xSemaphoreGive(s_boot_settled);   /* nothing to wait for */
+        }
     }
 
     return ESP_OK;
+}
+
+bool app_storage_wait_boot_settled(uint32_t timeout_ms)
+{
+    if (s_boot_settled == NULL) {
+        return false;
+    }
+    return xSemaphoreTake(s_boot_settled, pdMS_TO_TICKS(timeout_ms)) == pdTRUE;
 }
 
 /* USB MSC helper functions */

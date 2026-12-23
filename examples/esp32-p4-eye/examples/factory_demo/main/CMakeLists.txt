@@ -17,4 +17,4 @@ file(GLOB_RECURSE LV_UI_SOURCES ${LV_UI_DIR}/*.c)
 
 idf_component_register(SRCS "main.c" ${LV_UI_SOURCES} ${APP_ALL_SOURCES}
                     INCLUDE_DIRS "." ${LV_UI_DIR} ${APP_DIR} ${APP_DIR}/Video
-                    REQUIRES esp_driver_ppa esp_driver_spi nvs_flash esp_app_format console bt esp_http_server)
+                    REQUIRES esp_driver_ppa esp_driver_spi esp_adc nvs_flash esp_app_format console bt esp_http_server)

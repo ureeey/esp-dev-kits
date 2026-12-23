@@ -35,6 +35,7 @@
 #include "app_ble.h"
 #include "app_qr.h"
 #include "app_temp.h"
+#include "app_batt.h"
 
 #include "esp_app_desc.h"
 
@@ -128,6 +129,13 @@ static char qr_status_buf[96];
 #define CLOCK_CELLS       8
 static lv_obj_t *clock_cont = NULL;
 static lv_obj_t *clock_cells[CLOCK_CELLS];
+
+/* Main page battery voltage chip (top right): "4.0V" in 4 fixed cells
+ * (montserrat_14: 4 x 11px + 8px pad = 52px, sits clear of the uptime
+ * clock). Text turns red below APP_BATT_LOW_MV. */
+#define BATT_VOLT_CELLS   4
+static lv_obj_t *batt_cont = NULL;
+static lv_obj_t *batt_cells[BATT_VOLT_CELLS];
 
 /* Video page info text: "1080P 21fps H264", same fixed-cell treatment.
  * 16 cells = the max text length ("1080P 21fps H264"; fps is capped at 30
@@ -254,6 +262,30 @@ static void ui_extra_update_temp_page(void)
 }
 
 /**
+ * @brief Update the main page battery voltage chip from the latest reading
+ */
+static void ui_extra_update_batt(void)
+{
+    if (batt_cont == NULL) {
+        return;
+    }
+    app_batt_reading_t r;
+    char val[16];
+    bool low = false;
+    if (app_batt_get_reading(&r) && r.valid) {
+        snprintf(val, sizeof(val), "%.1fV", (double)r.vbat_mv / 1000.0);
+        low = r.vbat_mv < APP_BATT_LOW_MV;
+    } else {
+        snprintf(val, sizeof(val), "---V");
+    }
+    ui_extra_set_fixed_text(batt_cells, BATT_VOLT_CELLS, val);
+    lv_color_t color = low ? lv_color_hex(0xCC0000) : lv_color_hex(0x000000);
+    for (int i = 0; i < BATT_VOLT_CELLS; i++) {
+        lv_obj_set_style_text_color(batt_cells[i], color, 0);
+    }
+}
+
+/**
  * @brief 1 Hz UI timer: refreshes the main page uptime clock on every
  *        second change and the video page actual-fps text
  */
@@ -271,6 +303,7 @@ static void ui_extra_clock_timer_cb(lv_timer_t *timer)
 
     ui_extra_update_video_info_label();
     ui_extra_update_wifi_status();
+    ui_extra_update_batt();
 }
 
 /**
@@ -1186,6 +1219,11 @@ void ui_extra_clear_page(void)
         lv_obj_add_flag(clock_cont, LV_OBJ_FLAG_HIDDEN);
     }
 
+    // Hide main page battery voltage chip if it exists
+    if (batt_cont != NULL) {
+        lv_obj_add_flag(batt_cont, LV_OBJ_FLAG_HIDDEN);
+    }
+
     // Hide version page label if it exists
     if (version_page_label != NULL) {
         lv_obj_add_flag(version_page_label, LV_OBJ_FLAG_HIDDEN);
@@ -1261,6 +1299,10 @@ static void ui_extra_redirect_to_main_page(void)
     }
     if (clock_cont != NULL) {
         lv_obj_clear_flag(clock_cont, LV_OBJ_FLAG_HIDDEN);
+    }
+    if (batt_cont != NULL) {
+        lv_obj_clear_flag(batt_cont, LV_OBJ_FLAG_HIDDEN);
+        ui_extra_update_batt();
     }
 
     /* WiFi status chip (bottom center): icon + connected SSID, IP line below */
@@ -2710,6 +2752,14 @@ void ui_extra_init(void)
     lv_obj_align(clock_cont, LV_ALIGN_TOP_MID, 0, 4);
     ui_extra_set_fixed_text(clock_cells, CLOCK_CELLS, "00:00:00");
     lv_obj_add_flag(clock_cont, LV_OBJ_FLAG_HIDDEN);
+
+    /* Main page battery voltage chip (top right): 4 fixed cells, "4.0V" */
+    batt_cont = ui_extra_create_fixed_text(ui_ScreenCamera, &lv_font_montserrat_14,
+                                           "0123456789.V-", 4,
+                                           batt_cells, BATT_VOLT_CELLS);
+    lv_obj_align(batt_cont, LV_ALIGN_TOP_RIGHT, -4, 4);
+    ui_extra_set_fixed_text(batt_cells, BATT_VOLT_CELLS, "---V");
+    lv_obj_add_flag(batt_cont, LV_OBJ_FLAG_HIDDEN);
 
     /* 1 Hz UI timer: uptime clock + video info label */
     lv_timer_create(ui_extra_clock_timer_cb, 1000, NULL);

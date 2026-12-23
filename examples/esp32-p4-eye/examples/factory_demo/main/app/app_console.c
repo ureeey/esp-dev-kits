@@ -10,6 +10,7 @@
  *   log_level  Set log level: log_level <tag|*> <N|E|W|I|D|V>
  *   sd         SD card mount status
  *   temp       Print the latest MAX6675 temperature reading
+ *   batt       Print the battery voltage (ADC2 CH0 / GPIO49)
  *   sample     Write sample temp/weight/meta session files (zip packaging test)
  *   wifi       WiFi scan (placeholder, filled in with esp-hosted work)
  */
@@ -38,6 +39,7 @@
 #include "app_ble.h"
 #include "app_qr.h"
 #include "app_temp.h"
+#include "app_batt.h"
 
 static const char *TAG = "app_console";
 
@@ -158,6 +160,26 @@ static int cmd_temp(int argc, char **argv)
     } else {
         printf("Temp: %.2f C (raw=0x%04x), sampled %d ms ago\n", (double)r.temp_c, r.raw, age_ms);
     }
+    return 0;
+}
+
+/*--------------- command: batt ---------------*/
+static int cmd_batt(int argc, char **argv)
+{
+    app_batt_reading_t r;
+    if (!app_batt_sample_now(&r)) {
+        printf("Batt: no sample (ADC not initialized?)\n");
+        return 1;
+    }
+    int age_ms = (int)(esp_timer_get_time() / 1000 - r.sample_ms);
+    if (!r.valid) {
+        printf("Batt: invalid (vbat=%d mV, ADC=%d mV, raw=%d, %u samples), sampled %d ms ago\n",
+               r.vbat_mv, r.adc_mv, r.raw, (unsigned)r.samples, age_ms);
+        return 1;
+    }
+    printf("Batt: %d.%03d V (ADC %d mV, raw %d, %u samples), sampled %d ms ago\n",
+           r.vbat_mv / 1000, r.vbat_mv % 1000, r.adc_mv, r.raw,
+           (unsigned)r.samples, age_ms);
     return 0;
 }
 
@@ -488,6 +510,12 @@ static const esp_console_cmd_t s_console_cmds[] = {
         .help = "Print the latest MAX6675 temperature reading",
         .hint = NULL,
         .func = &cmd_temp,
+    },
+    {
+        .command = "batt",
+        .help = "Print the battery voltage (ADC2 CH0 / GPIO49)",
+        .hint = NULL,
+        .func = &cmd_batt,
     },
     {
         .command = "sample",

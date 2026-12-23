@@ -24,6 +24,7 @@
 #include "esp_heap_caps.h"
 #include "app_wifi.h"
 #include "app_temp.h"
+#include "app_batt.h"
 
 static const char *TAG = "main";
 
@@ -127,6 +128,10 @@ void app_main(void)
     // Initialize the MAX6675 temperature sensor module (SPI3 + power GPIO)
     ESP_LOGI(TAG, "Initialize the temperature sensor (MAX6675)");
     ESP_ERROR_CHECK(app_temp_init());
+
+    // Initialize the battery voltage monitor (ADC2 channel 0 = GPIO49)
+    ESP_LOGI(TAG, "Initialize the battery voltage monitor (GPIO49 / ADC2_CH0)");
+    ESP_ERROR_CHECK(app_batt_init());
 
     // Initialize the serial console
     ESP_LOGI(TAG, "Initialize the serial console");

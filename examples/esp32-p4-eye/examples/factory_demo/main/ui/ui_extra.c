@@ -204,12 +204,34 @@ static lv_obj_t *ui_extra_create_fixed_text(lv_obj_t *parent, const lv_font_t *f
  */
 static void ui_extra_set_fixed_text(lv_obj_t **cells, int max_cells, const char *txt)
 {
+    bool changed = false;
     int i = 0;
+    /* Only touch cells whose character actually changed: avoids the
+     * once-per-second heap churn + 16 tiny partial redraws when the text
+     * is unchanged (e.g. fps while idle or between fps changes). */
     for (; i < max_cells && txt[i] != '\0'; i++) {
-        lv_label_set_text_fmt(cells[i], "%c", txt[i]);
+        const char *cur = lv_label_get_text(cells[i]);
+        if (cur == NULL || cur[0] != txt[i] || cur[1] != '\0') {
+            char ch[2] = { txt[i], '\0' };
+            lv_label_set_text(cells[i], ch);
+            changed = true;
+        }
     }
     for (; i < max_cells; i++) {
-        lv_label_set_text(cells[i], "");
+        const char *cur = lv_label_get_text(cells[i]);
+        if (cur != NULL && cur[0] != '\0') {
+            lv_label_set_text(cells[i], "");
+            changed = true;
+        }
+    }
+    /* Invalidate the chip container once: LVGL joins it with the changed
+     * cell rects into a single dirty area (one render + one SPI flush)
+     * instead of one tiny flush per cell. */
+    if (changed && max_cells > 0) {
+        lv_obj_t *cont = lv_obj_get_parent(cells[0]);
+        if (cont != NULL) {
+            lv_obj_invalidate(cont);
+        }
     }
 }
 

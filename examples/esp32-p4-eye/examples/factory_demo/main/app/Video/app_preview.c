@@ -4,6 +4,14 @@
  * Owns the LCD display path: PPA SRM (YUV420 O_UYY_E_VYY -> RGB565),
  * RGB565 byte swap, lv_canvas + lv_refr_now under bsp_display_lock.
  * Runs on core0 at priority 4, below image_capture (6).
+ *
+ * Double (ping-pong) PSRAM canvases: PPA + byte swap run OUTSIDE the
+ * display lock into the back canvas while LVGL keeps reading the stable
+ * front canvas (e.g. the 1 Hz partial redraws of the recording timer /
+ * fps chip over the preview). Only the pointer swap + full-screen
+ * lv_refr_now happen under bsp_display_lock. Without this, a partial
+ * LVGL redraw could sample the canvas while PPA was rewriting it,
+ * producing a ~1 Hz local glitch in the top-right / bottom overlay areas.
  */
 
 #include "esp_log.h"
@@ -36,7 +44,8 @@ static portMUX_TYPE s_slot_lock = portMUX_INITIALIZER_UNLOCKED;
 static TaskHandle_t s_task = NULL;
 static StackType_t *s_stack = NULL;      /* PSRAM static stack */
 static StaticTask_t s_tcb;
-static uint8_t *s_canvas = NULL;         /* single PSRAM canvas (240x240 RGB565) */
+static uint8_t *s_canvas[2] = {NULL, NULL}; /* ping-pong PSRAM canvases (240x240 RGB565) */
+static int s_visible = 0;                   /* index of the canvas attached to ui_PanelCanvas */
 static size_t s_cache_line = 64;
 static ppa_srm_rotation_angle_t s_rotation = PPA_SRM_ROTATION_ANGLE_0;
 
@@ -77,10 +86,15 @@ static void process_frame(app_frame_t *f)
 {
     int64_t t0 = esp_timer_get_time();
 
+    /* Write the new frame into the back canvas; LVGL keeps reading the
+     * front canvas (never written while it is visible). */
+    int write_idx = (s_visible == 0) ? 1 : 0;
+    uint8_t *back = s_canvas[write_idx];
+
     esp_err_t ret = app_image_process_video_frame(
         f->buf, f->w, f->h,
         s_rotation,
-        s_canvas,
+        back,
         ALIGN_UP(BSP_LCD_H_RES * BSP_LCD_V_RES * 2, s_cache_line));
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "PPA preview failed: 0x%x", ret);
@@ -89,11 +103,12 @@ static void process_frame(app_frame_t *f)
     }
     int64_t t1 = esp_timer_get_time();
 
-    swap_rgb565_bytes((uint16_t *)s_canvas, BSP_LCD_H_RES * BSP_LCD_V_RES);
+    swap_rgb565_bytes((uint16_t *)back, BSP_LCD_H_RES * BSP_LCD_V_RES);
     int64_t t2 = esp_timer_get_time();
 
     bsp_display_lock(0);
-    lv_canvas_set_buffer(ui_PanelCanvas, s_canvas, BSP_LCD_H_RES, BSP_LCD_V_RES, LV_IMG_CF_TRUE_COLOR);
+    s_visible = write_idx;
+    lv_canvas_set_buffer(ui_PanelCanvas, back, BSP_LCD_H_RES, BSP_LCD_V_RES, LV_IMG_CF_TRUE_COLOR);
     lv_refr_now(NULL);
     bsp_display_unlock();
     int64_t t3 = esp_timer_get_time();
@@ -142,18 +157,28 @@ esp_err_t app_preview_init(void)
         return ret;
     }
 
-    s_canvas = heap_caps_aligned_calloc(s_cache_line, 1,
-                                        BSP_LCD_H_RES * BSP_LCD_V_RES * 2,
-                                        MALLOC_CAP_SPIRAM);
-    if (s_canvas == NULL) {
-        ESP_LOGE(TAG, "no PSRAM for preview canvas");
-        return ESP_ERR_NO_MEM;
+    for (int i = 0; i < 2; i++) {
+        s_canvas[i] = heap_caps_aligned_calloc(s_cache_line, 1,
+                                               BSP_LCD_H_RES * BSP_LCD_V_RES * 2,
+                                               MALLOC_CAP_SPIRAM);
+        if (s_canvas[i] == NULL) {
+            ESP_LOGE(TAG, "no PSRAM for preview canvas %d", i);
+            if (s_canvas[0] != NULL) {
+                heap_caps_free(s_canvas[0]);
+                s_canvas[0] = NULL;
+            }
+            return ESP_ERR_NO_MEM;
+        }
     }
 
     /* New task stacks must live in PSRAM (internal RAM is tight) */
     s_stack = heap_caps_malloc(PREVIEW_TASK_STACK_SIZE, MALLOC_CAP_SPIRAM);
     if (s_stack == NULL) {
         ESP_LOGE(TAG, "no PSRAM for preview task stack");
+        for (int i = 0; i < 2; i++) {
+            heap_caps_free(s_canvas[i]);
+            s_canvas[i] = NULL;
+        }
         return ESP_ERR_NO_MEM;
     }
 

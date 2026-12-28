@@ -80,6 +80,49 @@ bool app_ble_ctrl_connected_is(const ble_ctrl_dev_t *dev);
 /** @brief Human-readable name (or MAC) of the connected device, "" if none. */
 void app_ble_ctrl_get_connected_name(char *buf, size_t len);
 
+/* ---------- GATT (massage-chair command/notify characteristics) ---------- */
+
+/**
+ * @brief True once the chair service (0xFE70), command char (0001), notify
+ *        char (0002) and CCCD are found and notifications are enabled.
+ */
+bool app_ble_ctrl_is_gatt_ready(void);
+
+/** @brief True when GATT discovery or enabling notifications failed. */
+bool app_ble_ctrl_is_gatt_failed(void);
+
+/** @brief True when GATT is ready and the notify subscription is active. */
+bool app_ble_ctrl_is_notify_enabled(void);
+
+/** @brief Dump the last discovered GATT service/characteristic/descriptor table. */
+void app_ble_ctrl_dump_gatt(void);
+
+/**
+ * @brief True while a command is awaiting its notify feedback or queued behind one.
+ * @param cmd_id optional: pending command id (1..3)
+ */
+bool app_ble_ctrl_get_pending_cmd(int *cmd_id);
+
+typedef enum {
+    BLE_CMD_FB_SOURCE_NONE = 0,
+    BLE_CMD_FB_SOURCE_NOTIFY,       /* notify value 0x01 success / 0x00 failure */
+    BLE_CMD_FB_SOURCE_LOCAL_SEND,   /* local write-no-rsp call failed */
+    BLE_CMD_FB_SOURCE_TIMEOUT,      /* no valid notify within timeout */
+    BLE_CMD_FB_SOURCE_DISCONNECT,   /* disconnected while awaiting notify */
+} ble_cmd_feedback_source_t;
+
+/**
+ * @brief Last command result: 1 = success, 0 = failure.
+ *
+ * @param seq    optional: monotonically increasing feedback sequence number
+ * @param cmd_id optional: command id (1..3)
+ * @param result optional: 1 success, 0 failure
+ * @param source optional: where the result came from
+ * @return true if at least one feedback has been produced.
+ */
+bool app_ble_ctrl_get_cmd_feedback(uint32_t *seq, int *cmd_id, int *result,
+                                   ble_cmd_feedback_source_t *source);
+
 /* ---------- paired device store ---------- */
 
 int app_ble_ctrl_paired_count(void);
@@ -109,14 +152,15 @@ esp_err_t app_ble_ctrl_select_paired(int idx);
 /** @brief Format a display name: advertised name, or MAC if the name is empty. */
 void app_ble_ctrl_format_name(const ble_ctrl_dev_t *dev, char *buf, size_t len);
 
-/* ---------- reserved control commands ---------- */
+/* ---------- control commands ---------- */
 
 /**
- * @brief Send a reserved control command (1..3) to the connected device.
+ * @brief Send a massage-chair command (1..3).
  *
- * The massage-chair GATT protocol is not wired yet: this logs the command
- * and returns ESP_OK only when a device is connected.  The actual GATT
- * write will be filled in here once the protocol is provided.
+ * Writes one byte 0x01/0x02/0x03 to the chair command characteristic
+ * (WRITE NO RESPONSE) and waits for the notify feedback on characteristic
+ * 0002 (0x01 = success, 0x00 = failure).  Feedback is reported through
+ * app_ble_ctrl_get_cmd_feedback().
  */
 esp_err_t app_ble_ctrl_send_cmd(int cmd_id);
 

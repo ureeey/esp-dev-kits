@@ -184,6 +184,31 @@ static int cmd_ble(int argc, char **argv)
         char name[BLE_CTRL_NAME_LEN] = "";
         app_ble_ctrl_get_connected_name(name, sizeof(name));
         printf("Connected: %s\n", name[0] ? name : "(none)");
+        printf("GATT: ready=%d failed=%d notify_enabled=%d\n",
+               app_ble_ctrl_is_gatt_ready(), app_ble_ctrl_is_gatt_failed(),
+               app_ble_ctrl_is_notify_enabled());
+        int pending_cmd = 0;
+        if (app_ble_ctrl_get_pending_cmd(&pending_cmd)) {
+            printf("Pending cmd: %d\n", pending_cmd);
+        }
+        uint32_t fb_seq = 0;
+        int fb_cmd = 0;
+        int fb_result = 0;
+        ble_cmd_feedback_source_t fb_src = BLE_CMD_FB_SOURCE_NONE;
+        if (app_ble_ctrl_get_cmd_feedback(&fb_seq, &fb_cmd, &fb_result,
+                                          &fb_src)) {
+            const char *src;
+            switch (fb_src) {
+            case BLE_CMD_FB_SOURCE_NOTIFY:     src = "notify"; break;
+            case BLE_CMD_FB_SOURCE_LOCAL_SEND: src = "local-send"; break;
+            case BLE_CMD_FB_SOURCE_TIMEOUT:    src = "timeout"; break;
+            case BLE_CMD_FB_SOURCE_DISCONNECT: src = "disconnect"; break;
+            default:                           src = "none"; break;
+            }
+            const char *res = (fb_result == 1) ? "success" : "fail";
+            printf("Last cmd feedback: cmd=%d result=%d (%s, source=%s, seq=%u)\n",
+                   fb_cmd, fb_result, res, src, (unsigned)fb_seq);
+        }
         print_paired_list();
         print_scan_results();
         return 0;
@@ -291,6 +316,12 @@ static int cmd_ble(int argc, char **argv)
         return 0;
     }
 
+    if (strcmp(sub, "gatt") == 0) {
+        app_ble_ctrl_dump_gatt();
+        printf("GATT table dumped to log\n");
+        return 0;
+    }
+
     if (strcmp(sub, "cmd") == 0) {
         if (argc < 3) {
             printf("usage: ble cmd <1|2|3>\n");
@@ -302,11 +333,11 @@ static int cmd_ble(int argc, char **argv)
             printf("cmd %d failed: %s\n", id, esp_err_to_name(err));
             return 1;
         }
-        printf("cmd %d sent (reserved; protocol bytes TBD)\n", id);
+        printf("cmd %d requested (write-no-rsp, waiting notify feedback)\n", id);
         return 0;
     }
 
-    printf("usage: ble [status|scan [secs]|list|paired|connect <n>|delete <n>|cmd <1|2|3>]\n");
+    printf("usage: ble [status|scan [secs]|list|paired|connect <n>|delete <n>|gatt|cmd <1|2|3>]\n");
     return 1;
 }
 
@@ -414,8 +445,8 @@ static const esp_console_cmd_t s_console_cmds[] = {
     },
     {
         .command = "ble",
-        .help = "BLE debug/control: status, scan, list, paired, connect, delete, cmd",
-        .hint = "[status|scan [secs]|list|paired|connect <n>|delete <n>|cmd <1|2|3>]",
+        .help = "BLE debug/control: status, scan, list, paired, connect, delete, gatt, cmd",
+        .hint = "[status|scan [secs]|list|paired|connect <n>|delete <n>|gatt|cmd <1|2|3>]",
         .func = &cmd_ble,
     },
     {

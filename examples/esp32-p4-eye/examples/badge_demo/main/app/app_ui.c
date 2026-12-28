@@ -111,6 +111,8 @@ static text_cache_t s_ctrl_dev;
 static text_cache_t s_ctrl_idx;
 static text_cache_t s_ctrl_status;
 static bool       s_ctrl_prev_conn = false;
+static uint32_t   s_ctrl_fb_seq_last = 0;
+static int        s_ctrl_send_hint_cmd = 0;
 static bool       s_ctrl_msg_valid = false;
 static int64_t    s_ctrl_msg_until_ms = 0;
 static char       s_ctrl_msg[160];
@@ -495,6 +497,15 @@ static void ui_show_page(page_t page)
     if (page == PAGE_CONTROL) {
         s_ctrl_msg_valid = false;
         s_ctrl_msg_until_ms = 0;
+        s_ctrl_send_hint_cmd = 0;
+        uint32_t fb_seq = 0;
+        int fb_cmd = 0;
+        int fb_result = 0;
+        ble_cmd_feedback_source_t fb_src = BLE_CMD_FB_SOURCE_NONE;
+        if (app_ble_ctrl_get_cmd_feedback(&fb_seq, &fb_cmd, &fb_result,
+                                          &fb_src)) {
+            s_ctrl_fb_seq_last = fb_seq;
+        }
         s_ctrl_prev_conn = app_ble_ctrl_is_connected();
         control_refresh(true);
     } else if (page == PAGE_SCAN) {
@@ -645,11 +656,38 @@ static void ctrl_set_status_msg(const char *text, lv_color_t color, uint32_t dur
     text_cache_set(&s_ctrl_status, s_ctrl_msg, s_ctrl_msg_color);
 }
 
-static void ctrl_send_cmd(int cmd_id, const char *label)
+static void ctrl_poll_feedback(void)
 {
-    char msg[160];
+    uint32_t seq = 0;
+    int cmd_id = 0;
+    int result = 0;
+    ble_cmd_feedback_source_t source = BLE_CMD_FB_SOURCE_NONE;
+    if (!app_ble_ctrl_get_cmd_feedback(&seq, &cmd_id, &result, &source)) {
+        return;
+    }
+    if (seq == s_ctrl_fb_seq_last) {
+        return;
+    }
+    s_ctrl_fb_seq_last = seq;
+    s_ctrl_send_hint_cmd = 0;
 
+    const char *text;
+    if (source == BLE_CMD_FB_SOURCE_LOCAL_SEND) {
+        text = "发送失败";
+    } else {
+        text = (result == 1) ? "成功" : "失败";
+    }
+
+    char msg[48];
+    snprintf(msg, sizeof(msg), "指令%d %s", cmd_id, text);
+    ctrl_set_status_msg(msg, (result == 1) ? col(COL_GREEN) : col(COL_RED),
+                        3000);
+}
+
+static void ctrl_send_cmd(int cmd_id)
+{
     if (!app_ble_ctrl_is_connected()) {
+        s_ctrl_send_hint_cmd = 0;
         if (app_ble_ctrl_is_failed()) {
             ctrl_set_status_msg("蓝牙不可用", col(COL_RED), 2000);
         } else if (app_ble_ctrl_is_connecting()) {
@@ -661,12 +699,26 @@ static void ctrl_send_cmd(int cmd_id, const char *label)
         }
         return;
     }
+    if (app_ble_ctrl_is_gatt_failed()) {
+        s_ctrl_send_hint_cmd = 0;
+        ctrl_set_status_msg("设备服务不可用", col(COL_RED), 2000);
+        return;
+    }
+    if (!app_ble_ctrl_is_gatt_ready()) {
+        s_ctrl_send_hint_cmd = 0;
+        ctrl_set_status_msg("正在发现服务...", col(COL_AMBER), 2000);
+        return;
+    }
 
     if (app_ble_ctrl_send_cmd(cmd_id) == ESP_OK) {
-        snprintf(msg, sizeof(msg), "已发送：%s", label);
-        ctrl_set_status_msg(msg, col(COL_GREEN), 3000);
+        /* Status follows the real pending-write state polled every 100 ms. */
+        s_ctrl_send_hint_cmd = cmd_id;
+        s_ctrl_msg_valid = false;
+        s_ctrl_msg_until_ms = 0;
+        control_refresh(false);
     } else {
-        ctrl_set_status_msg("未连接设备", col(COL_RED), 2000);
+        s_ctrl_send_hint_cmd = 0;
+        ctrl_set_status_msg("发送失败", col(COL_RED), 2000);
     }
 }
 
@@ -676,6 +728,12 @@ static void control_refresh(bool force)
     bool failed = app_ble_ctrl_is_failed();
     bool conn = app_ble_ctrl_is_connected();
     bool connecting = app_ble_ctrl_is_connecting();
+    bool gatt_ready = conn && app_ble_ctrl_is_gatt_ready();
+    bool gatt_failed = conn && app_ble_ctrl_is_gatt_failed();
+
+    if (!conn || connecting || gatt_failed || (conn && !gatt_ready)) {
+        s_ctrl_send_hint_cmd = 0;
+    }
 
     char name[BLE_CTRL_NAME_LEN] = "";
     if (conn) {
@@ -718,7 +776,12 @@ static void control_refresh(bool force)
             ui_ellipsize(raw, msg, sizeof(msg), UI_W - 12);
             ctrl_set_status_msg(msg, col(COL_GREEN), 3000);
         } else if (!conn && s_ctrl_prev_conn) {
-            ctrl_set_status_msg("连接已断开", col(COL_AMBER), 3000);
+            /* Do not overwrite a fresh command-result message (e.g. a
+             * write timeout/disconnect failure) with the generic notice. */
+            if (!s_ctrl_msg_valid ||
+                (s_ctrl_msg_until_ms != 0 && now >= s_ctrl_msg_until_ms)) {
+                ctrl_set_status_msg("连接已断开", col(COL_AMBER), 3000);
+            }
         }
     }
     s_ctrl_prev_conn = conn;
@@ -738,11 +801,37 @@ static void control_refresh(bool force)
         text_cache_set_connecting(&s_ctrl_status, dot_count, col(COL_AMBER));
         return;
     }
+    if (gatt_failed) {
+        s_ctrl_msg_valid = false;
+        text_cache_set(&s_ctrl_status, "设备服务不可用", col(COL_RED));
+        return;
+    }
+    if (conn && !gatt_ready) {
+        s_ctrl_msg_valid = false;
+        text_cache_set(&s_ctrl_status, "正在发现服务...", col(COL_AMBER));
+        return;
+    }
+    ctrl_poll_feedback();
     if (s_ctrl_msg_valid && (s_ctrl_msg_until_ms == 0 || now < s_ctrl_msg_until_ms)) {
         text_cache_set(&s_ctrl_status, s_ctrl_msg, s_ctrl_msg_color);
         return;
     }
     s_ctrl_msg_valid = false;
+
+    int pending_cmd = 0;
+    if (conn && gatt_ready && app_ble_ctrl_get_pending_cmd(&pending_cmd)) {
+        s_ctrl_send_hint_cmd = 0;
+        char msg[48];
+        snprintf(msg, sizeof(msg), "指令%d 发送中...", pending_cmd);
+        text_cache_set(&s_ctrl_status, msg, col(COL_AMBER));
+        return;
+    }
+    if (conn && gatt_ready && s_ctrl_send_hint_cmd != 0) {
+        char msg[48];
+        snprintf(msg, sizeof(msg), "指令%d 发送中...", s_ctrl_send_hint_cmd);
+        text_cache_set(&s_ctrl_status, msg, col(COL_AMBER));
+        return;
+    }
 
     if (conn) {
         text_cache_set(&s_ctrl_status, "已连接，等待指令", col(COL_GREEN));
@@ -1300,7 +1389,7 @@ static void ui_handle_key(app_ui_key_t key)
             ui_show_page(PAGE_SCAN);
             break;
         case PAGE_CONTROL:
-            ctrl_send_cmd(1, "指令1");
+            ctrl_send_cmd(1);
             break;
         case PAGE_SCAN:
             scan_move_selection(-1);
@@ -1319,7 +1408,7 @@ static void ui_handle_key(app_ui_key_t key)
             ui_show_page(PAGE_DELETE);
             break;
         case PAGE_CONTROL:
-            ctrl_send_cmd(2, "指令2");
+            ctrl_send_cmd(2);
             break;
         case PAGE_SCAN:
             scan_move_selection(1);
@@ -1337,7 +1426,7 @@ static void ui_handle_key(app_ui_key_t key)
         case PAGE_BADGE:
             break;
         case PAGE_CONTROL:
-            ctrl_send_cmd(3, "指令3");
+            ctrl_send_cmd(3);
             break;
         case PAGE_SCAN:
             scan_pair_selected();

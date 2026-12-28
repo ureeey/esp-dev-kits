@@ -16,6 +16,7 @@
  */
 
 #include <string.h>
+#include <strings.h>
 #include <stdio.h>
 
 #include "esp_log.h"
@@ -34,7 +35,9 @@
 
 #include "host/ble_hs.h"
 #include "host/ble_gap.h"
+#include "host/ble_uuid.h"
 #include "host/util/util.h"
+#include "os/os_mbuf.h"
 #include "nimble/nimble_port.h"
 #include "nimble/nimble_port_freertos.h"
 
@@ -50,6 +53,26 @@ static const char *TAG = "ble_ctrl";
 #define MANUAL_CONNECT_TIMEOUT_MS  10000
 #define AUTO_RETRY_DELAY_US (5LL * 1000 * 1000)
 #define WORKER_STACK_BYTES  8192
+
+#define GATT_DISC_TIMEOUT_US     (5LL * 1000 * 1000)
+#define CMD_NOTIFY_TIMEOUT_MS    5000
+#define CMD_NOTIFY_SETTLE_US     (300LL * 1000)
+#define GATT_MAX_SVCS            16
+#define GATT_MAX_CHRS            64
+#define GATT_MAX_DSCS            16
+#define NOTIFY_Q_LEN             8
+#define NOTIFY_DATA_MAX          8
+
+/* Massage-chair GATT protocol (from the vendor BLE debug screenshots):
+ *   service 0000fe70-...   -> write char 00000001-... (WRITE NO RESPONSE)
+ *                             notify char 00000002-... (NOTIFY + CCCD 0x2902)
+ *   command: one byte 0x01 / 0x02 / 0x03
+ *   feedback via notify: 0x01 = success, 0x00 = failure
+ */
+#define CHAIR_SVC_UUID16         0xFE70
+#define CHAIR_CMD_CHR_UUID16     0x0001
+#define CHAIR_NTF_CHR_UUID16     0x0002
+#define GATT_CCCD_UUID16         0x2902
 
 #define EVT_SYNC            BIT0
 
@@ -135,6 +158,107 @@ static ble_ctrl_dev_t    s_pending_connect_dev;
 static int64_t           s_auto_retry_due_us = 0;
 static int64_t           s_connect_deadline_us = 0;   /* watchdog for a stuck connect procedure */
 
+/* ---------- GATT discovery / command write state ---------- */
+typedef enum {
+    GATT_ST_IDLE = 0,
+    GATT_ST_DISCOVERING_SVCS,
+    GATT_ST_DISCOVERING_CHRS,
+    GATT_ST_DISCOVERING_DSCS,
+    GATT_ST_ENABLING_NOTIFY,
+    GATT_ST_READY,
+    GATT_ST_FAILED,
+} gatt_state_t;
+
+typedef enum {
+    GATT_CHR_ROLE_NONE = 0,
+    GATT_CHR_ROLE_CMD,
+    GATT_CHR_ROLE_NOTIFY,
+} gatt_chr_role_t;
+
+typedef struct {
+    uint16_t       start_handle;
+    uint16_t       end_handle;
+    ble_uuid_any_t uuid;
+} gatt_svc_rec_t;
+
+typedef struct {
+    uint16_t       def_handle;
+    uint16_t       val_handle;
+    uint8_t        properties;
+    uint8_t        svc_index;
+    uint8_t        role;
+    ble_uuid_any_t uuid;
+} gatt_chr_rec_t;
+
+typedef struct {
+    uint16_t       handle;
+    ble_uuid_any_t uuid;
+    bool           cccd;
+} gatt_dsc_rec_t;
+
+typedef struct {
+    uint16_t conn_handle;
+    uint16_t attr_handle;
+    uint16_t len;
+    uint8_t  data[NOTIFY_DATA_MAX];
+    bool     truncated;
+} notify_evt_t;
+
+static gatt_state_t s_gatt_state = GATT_ST_IDLE;
+static bool         s_gatt_need_discover = false;
+static bool         s_gatt_svc_done = false;
+static bool         s_gatt_chr_done = false;
+static bool         s_gatt_dsc_done = false;
+static bool         s_gatt_notify_enable_done = false;
+static int          s_gatt_notify_enable_status = 0;
+static uint16_t     s_gatt_disc_err = 0;
+static int          s_gatt_svc_index = 0;
+static int          s_gatt_svc_count = 0;
+static int          s_gatt_chr_count = 0;
+static int          s_gatt_dsc_count = 0;
+static bool         s_gatt_svc_truncated = false;
+static bool         s_gatt_chr_truncated = false;
+static bool         s_gatt_dsc_truncated = false;
+static int64_t      s_gatt_deadline_us = 0;
+static gatt_svc_rec_t s_gatt_svcs[GATT_MAX_SVCS];
+static gatt_chr_rec_t s_gatt_chrs[GATT_MAX_CHRS];
+static gatt_dsc_rec_t s_gatt_dscs[GATT_MAX_DSCS];
+
+static bool           s_gatt_svc_found = false;
+static bool           s_gatt_cmd_found = false;
+static bool           s_gatt_notify_found = false;
+static uint16_t       s_cmd_val_handle = 0;
+static uint8_t        s_cmd_props = 0;
+static ble_uuid_any_t s_cmd_uuid;
+static uint16_t       s_notify_val_handle = 0;
+static uint16_t       s_notify_def_handle = 0;
+static uint16_t       s_notify_svc_end_handle = 0;
+static uint8_t        s_notify_svc_index = 0;
+static uint8_t        s_notify_props = 0;
+static ble_uuid_any_t s_notify_uuid;
+static uint16_t       s_cccd_handle = 0;
+
+static bool           s_cmd_awaiting_notify = false;
+static int            s_awaiting_cmd_id = 0;
+static int64_t        s_notify_deadline_us = 0;
+static int64_t        s_notify_settle_until_us = 0;
+static bool           s_pending_cmd_valid = false;
+static int            s_pending_cmd_id = 0;
+
+static notify_evt_t   s_notify_q[NOTIFY_Q_LEN];
+static uint8_t        s_notify_q_head = 0;
+static uint8_t        s_notify_q_tail = 0;
+static uint8_t        s_notify_q_count = 0;
+static uint32_t       s_notify_q_dropped = 0;
+
+/* Last command feedback: 1 = success, 0 = failure */
+static bool           s_cmd_feedback_log_pending = false;
+static int            s_cmd_feedback_detail = 0;
+static uint32_t       s_cmd_feedback_seq = 0;
+static int            s_cmd_feedback_cmd = 0;
+static int            s_cmd_feedback_result = -1;
+static ble_cmd_feedback_source_t s_cmd_feedback_source = BLE_CMD_FB_SOURCE_NONE;
+
 /* ---------- small helpers ---------- */
 
 static bool dev_addr_equal(const ble_ctrl_dev_t *a, const ble_ctrl_dev_t *b)
@@ -177,6 +301,89 @@ void app_ble_ctrl_format_name(const ble_ctrl_dev_t *dev, char *buf, size_t len)
                  dev->addr[5], dev->addr[4], dev->addr[3],
                  dev->addr[2], dev->addr[1], dev->addr[0]);
     }
+}
+
+static void uuid_to_string(const ble_uuid_any_t *uuid, char *buf, size_t len)
+{
+    if (buf == NULL || len == 0) {
+        return;
+    }
+    if (uuid == NULL) {
+        buf[0] = '\0';
+        return;
+    }
+    char tmp[BLE_UUID_STR_LEN];
+    ble_uuid_to_str(&uuid->u, tmp);
+    snprintf(buf, len, "%s", tmp);
+}
+
+/* Match a 16-bit UUID against either NimBLE's short form or the expanded
+ * Bluetooth base UUID form 0000xxxx-0000-1000-8000-00805f9b34fb. */
+static bool uuid_is_16(const ble_uuid_any_t *uuid, uint16_t value)
+{
+    if (uuid == NULL) {
+        return false;
+    }
+    if (uuid->u.type == BLE_UUID_TYPE_16) {
+        return uuid->u16.value == value;
+    }
+    if (uuid->u.type == BLE_UUID_TYPE_128) {
+        static const uint8_t base[12] = {
+            0xfb, 0x34, 0x9b, 0x5f, 0x80, 0x00,
+            0x00, 0x80, 0x00, 0x10, 0x00, 0x00,
+        };
+        return memcmp(uuid->u128.value, base, sizeof(base)) == 0 &&
+               uuid->u128.value[12] == (uint8_t)(value & 0xFF) &&
+               uuid->u128.value[13] == (uint8_t)(value >> 8) &&
+               uuid->u128.value[14] == 0x00 &&
+               uuid->u128.value[15] == 0x00;
+    }
+    return false;
+}
+
+static void gatt_reset_locked(void)
+{
+    /* A disconnect/switch while waiting for the notify feedback must still
+     * produce a failure feedback (0) so the UI does not stay on "sending". */
+    if (s_cmd_awaiting_notify && s_awaiting_cmd_id >= 1) {
+        s_cmd_feedback_seq++;
+        s_cmd_feedback_cmd = s_awaiting_cmd_id;
+        s_cmd_feedback_result = 0;
+        s_cmd_feedback_detail = BLE_HS_ENOTCONN;
+        s_cmd_feedback_source = BLE_CMD_FB_SOURCE_DISCONNECT;
+        s_cmd_feedback_log_pending = true;
+    }
+
+    s_gatt_state = GATT_ST_IDLE;
+    s_gatt_need_discover = false;
+    s_gatt_svc_done = false;
+    s_gatt_chr_done = false;
+    s_gatt_dsc_done = false;
+    s_gatt_notify_enable_done = false;
+    s_gatt_notify_enable_status = 0;
+    s_gatt_disc_err = 0;
+    s_gatt_svc_index = 0;
+    s_gatt_deadline_us = 0;
+    s_gatt_svc_found = false;
+    s_gatt_cmd_found = false;
+    s_gatt_notify_found = false;
+    s_cmd_val_handle = 0;
+    s_cmd_props = 0;
+    s_notify_val_handle = 0;
+    s_notify_def_handle = 0;
+    s_notify_svc_end_handle = 0;
+    s_notify_props = 0;
+    s_cccd_handle = 0;
+    s_cmd_awaiting_notify = false;
+    s_awaiting_cmd_id = 0;
+    s_notify_deadline_us = 0;
+    s_notify_settle_until_us = 0;
+    s_pending_cmd_valid = false;
+    s_pending_cmd_id = 0;
+    s_notify_q_head = 0;
+    s_notify_q_tail = 0;
+    s_notify_q_count = 0;
+    s_notify_q_dropped = 0;
 }
 
 static void store_reset(void)
@@ -316,6 +523,18 @@ static void start_pending_connect(void);
 static void ble_start_connect_link(const ble_ctrl_dev_t *dev, uint32_t timeout_ms);
 static void ble_worker_wake(void);
 static bool ble_worker_deferred(void);
+static bool ble_gatt_deferred(void);
+static void gatt_reset_locked(void);
+static int  gatt_svc_disc_cb(uint16_t conn_handle, const struct ble_gatt_error *error,
+                             const struct ble_gatt_svc *service, void *arg);
+static int  gatt_chr_disc_cb(uint16_t conn_handle, const struct ble_gatt_error *error,
+                             const struct ble_gatt_chr *chr, void *arg);
+static int  gatt_dsc_disc_cb(uint16_t conn_handle, const struct ble_gatt_error *error,
+                             uint16_t chr_val_handle, const struct ble_gatt_dsc *dsc,
+                             void *arg);
+static int  gatt_cccd_write_cb(uint16_t conn_handle, const struct ble_gatt_error *error,
+                               struct ble_gatt_attr *attr, void *arg);
+static bool ble_process_one_notify(void);
 static void ble_do_scan_start(void);
 static void ble_do_scan_stop(void);
 static void ble_do_connect_scan_dev(int idx);
@@ -324,6 +543,23 @@ static void ble_do_select_paired(int idx);
 static void ble_do_send_cmd(int cmd_id);
 
 /* ---------- scan result table ---------- */
+
+/* Hide unnamed devices (otherwise rendered as their MAC address), literal
+ * "N/A" names, and the long random-looking names starting with N or M
+ * emitted by some phones/accessories. */
+static bool scan_name_is_filtered(const char *name)
+{
+    if (name == NULL || name[0] == '\0') {
+        return true;
+    }
+    if (strcasecmp(name, "N/A") == 0) {
+        return true;
+    }
+    if (strlen(name) >= 20 && (name[0] == 'N' || name[0] == 'M')) {
+        return true;
+    }
+    return false;
+}
 
 static void scan_add_or_update(const ble_addr_t *addr, int8_t rssi,
                                const char *name, size_t name_len)
@@ -343,34 +579,28 @@ static void scan_add_or_update(const ble_addr_t *addr, int8_t rssi,
         }
     }
 
-    if (idx < 0) {
-        if (s_scan_count < BLE_CTRL_MAX_SCAN) {
-            idx = s_scan_count++;
-        } else if (clean[0] != '\0') {
-            /* Table full: replace an unnamed entry if this one has a name. */
-            for (int i = BLE_CTRL_MAX_SCAN - 1; i >= 0; i--) {
-                if (s_scan_devs[i].valid && s_scan_devs[i].dev.name[0] == '\0') {
-                    idx = i;
-                    break;
-                }
-            }
-        }
-        if (idx < 0) {
-            xSemaphoreGive(s_lock);
-            return;
-        }
+    if (idx >= 0) {
         scan_entry_t *e = &s_scan_devs[idx];
-        memset(e, 0, sizeof(*e));
-        e->valid = true;
-        e->dev.addr_type = addr->type;
-        memcpy(e->dev.addr, addr->val, 6);
+        e->rssi = rssi;
+        if (!scan_name_is_filtered(clean)) {
+            snprintf(e->dev.name, sizeof(e->dev.name), "%s", clean);
+        }
+        xSemaphoreGive(s_lock);
+        return;
     }
 
-    scan_entry_t *e = &s_scan_devs[idx];
-    e->rssi = rssi;
-    if (clean[0] != '\0') {
-        snprintf(e->dev.name, sizeof(e->dev.name), "%s", clean);
+    if (scan_name_is_filtered(clean) || s_scan_count >= BLE_CTRL_MAX_SCAN) {
+        xSemaphoreGive(s_lock);
+        return;
     }
+
+    scan_entry_t *e = &s_scan_devs[s_scan_count++];
+    memset(e, 0, sizeof(*e));
+    e->valid = true;
+    e->dev.addr_type = addr->type;
+    memcpy(e->dev.addr, addr->val, 6);
+    e->rssi = rssi;
+    snprintf(e->dev.name, sizeof(e->dev.name), "%s", clean);
 
     xSemaphoreGive(s_lock);
 }
@@ -457,6 +687,7 @@ static void start_pending_connect(void)
             s_connect_abort = false;
             s_connect_cancel_pending = false;
             s_scan_pending = false;
+            gatt_reset_locked();
             if (s_connected) {
                 s_waiting_old_disc = true;
                 old_handle = s_conn_handle;
@@ -1030,6 +1261,647 @@ static void ble_do_select_paired(int idx)
     }
 }
 
+/* ---------- GATT discovery / command write ---------- */
+
+static const char *gatt_state_name(gatt_state_t st)
+{
+    switch (st) {
+    case GATT_ST_IDLE:              return "idle";
+    case GATT_ST_DISCOVERING_SVCS:  return "discovering-services";
+    case GATT_ST_DISCOVERING_CHRS:  return "discovering-characteristics";
+    case GATT_ST_DISCOVERING_DSCS:  return "discovering-descriptors";
+    case GATT_ST_ENABLING_NOTIFY:   return "enabling-notify";
+    case GATT_ST_READY:             return "ready";
+    case GATT_ST_FAILED:            return "failed";
+    default:                        return "?";
+    }
+}
+
+static int gatt_svc_disc_cb(uint16_t conn_handle,
+                            const struct ble_gatt_error *error,
+                            const struct ble_gatt_svc *service, void *arg)
+{
+    (void)arg;
+    bool wake = false;
+
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    if (conn_handle == s_conn_handle &&
+        s_gatt_state == GATT_ST_DISCOVERING_SVCS) {
+        if (error->status == 0 && service != NULL) {
+            if (s_gatt_svc_count < GATT_MAX_SVCS) {
+                gatt_svc_rec_t *rec = &s_gatt_svcs[s_gatt_svc_count++];
+                rec->start_handle = service->start_handle;
+                rec->end_handle = service->end_handle;
+                rec->uuid = service->uuid;
+            } else {
+                s_gatt_svc_truncated = true;
+            }
+        } else {
+            s_gatt_disc_err = error->status;
+            s_gatt_svc_done = true;
+            wake = true;
+        }
+    }
+    xSemaphoreGive(s_lock);
+
+    if (wake) {
+        ble_worker_wake();
+    }
+    return 0;
+}
+
+static int gatt_chr_disc_cb(uint16_t conn_handle,
+                            const struct ble_gatt_error *error,
+                            const struct ble_gatt_chr *chr, void *arg)
+{
+    (void)arg;
+    bool wake = false;
+
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    if (conn_handle == s_conn_handle &&
+        s_gatt_state == GATT_ST_DISCOVERING_CHRS) {
+        if (error->status == 0 && chr != NULL) {
+            bool in_chair_svc =
+                (s_gatt_svc_index >= 0 && s_gatt_svc_index < s_gatt_svc_count &&
+                 uuid_is_16(&s_gatt_svcs[s_gatt_svc_index].uuid,
+                            CHAIR_SVC_UUID16));
+            uint8_t role = GATT_CHR_ROLE_NONE;
+            if (in_chair_svc && uuid_is_16(&chr->uuid, CHAIR_CMD_CHR_UUID16)) {
+                role = GATT_CHR_ROLE_CMD;
+                if (!s_gatt_cmd_found) {
+                    s_gatt_cmd_found = true;
+                    s_cmd_val_handle = chr->val_handle;
+                    s_cmd_props = chr->properties;
+                    s_cmd_uuid = chr->uuid;
+                }
+            } else if (in_chair_svc &&
+                       uuid_is_16(&chr->uuid, CHAIR_NTF_CHR_UUID16)) {
+                role = GATT_CHR_ROLE_NOTIFY;
+                if (!s_gatt_notify_found) {
+                    s_gatt_notify_found = true;
+                    s_notify_val_handle = chr->val_handle;
+                    s_notify_def_handle = chr->def_handle;
+                    s_notify_svc_index = (uint8_t)s_gatt_svc_index;
+                    s_notify_svc_end_handle =
+                        s_gatt_svcs[s_gatt_svc_index].end_handle;
+                    s_notify_props = chr->properties;
+                    s_notify_uuid = chr->uuid;
+                }
+            }
+            if (s_gatt_chr_count < GATT_MAX_CHRS) {
+                gatt_chr_rec_t *rec = &s_gatt_chrs[s_gatt_chr_count++];
+                rec->def_handle = chr->def_handle;
+                rec->val_handle = chr->val_handle;
+                rec->properties = chr->properties;
+                rec->svc_index = (uint8_t)s_gatt_svc_index;
+                rec->role = role;
+                rec->uuid = chr->uuid;
+            } else {
+                s_gatt_chr_truncated = true;
+            }
+        } else {
+            s_gatt_disc_err = error->status;
+            s_gatt_chr_done = true;
+            wake = true;
+        }
+    }
+    xSemaphoreGive(s_lock);
+
+    if (wake) {
+        ble_worker_wake();
+    }
+    return 0;
+}
+
+static int gatt_dsc_disc_cb(uint16_t conn_handle,
+                            const struct ble_gatt_error *error,
+                            uint16_t chr_val_handle,
+                            const struct ble_gatt_dsc *dsc, void *arg)
+{
+    (void)chr_val_handle;
+    (void)arg;
+    bool wake = false;
+
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    if (conn_handle == s_conn_handle &&
+        s_gatt_state == GATT_ST_DISCOVERING_DSCS) {
+        if (error->status == 0 && dsc != NULL) {
+            bool is_cccd = uuid_is_16(&dsc->uuid, GATT_CCCD_UUID16);
+            if (is_cccd && s_cccd_handle == 0) {
+                s_cccd_handle = dsc->handle;
+            }
+            if (s_gatt_dsc_count < GATT_MAX_DSCS) {
+                gatt_dsc_rec_t *rec = &s_gatt_dscs[s_gatt_dsc_count++];
+                rec->handle = dsc->handle;
+                rec->uuid = dsc->uuid;
+                rec->cccd = is_cccd;
+            } else {
+                s_gatt_dsc_truncated = true;
+            }
+        } else {
+            s_gatt_disc_err = error->status;
+            s_gatt_dsc_done = true;
+            wake = true;
+        }
+    }
+    xSemaphoreGive(s_lock);
+
+    if (wake) {
+        ble_worker_wake();
+    }
+    return 0;
+}
+
+static int gatt_cccd_write_cb(uint16_t conn_handle,
+                              const struct ble_gatt_error *error,
+                              struct ble_gatt_attr *attr, void *arg)
+{
+    (void)attr;
+    (void)arg;
+    bool wake = false;
+
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    if (conn_handle == s_conn_handle &&
+        s_gatt_state == GATT_ST_ENABLING_NOTIFY) {
+        s_gatt_notify_enable_status = (error != NULL) ? error->status : -1;
+        s_gatt_notify_enable_done = true;
+        wake = true;
+    }
+    xSemaphoreGive(s_lock);
+
+    if (wake) {
+        ble_worker_wake();
+    }
+    return 0;
+}
+
+/*
+ * Dequeue and handle one raw notification. Called from the BLE worker only.
+ * Returns true if an event was processed (so the worker loops immediately).
+ */
+static bool ble_process_one_notify(void)
+{
+    notify_evt_t evt;
+    bool have = false;
+    bool target = false;
+    bool ignored_no_pending = false;
+    bool ignored_invalid = false;
+    int64_t now = esp_timer_get_time();
+
+    memset(&evt, 0, sizeof(evt));
+
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    if (s_notify_q_count > 0) {
+        evt = s_notify_q[s_notify_q_head];
+        s_notify_q_head = (uint8_t)((s_notify_q_head + 1) % NOTIFY_Q_LEN);
+        s_notify_q_count--;
+        have = true;
+
+        target = (evt.conn_handle == s_conn_handle &&
+                  s_notify_val_handle != 0 &&
+                  evt.attr_handle == s_notify_val_handle);
+        if (target) {
+            if (!s_cmd_awaiting_notify) {
+                ignored_no_pending = true;
+            } else if (evt.len == 0 ||
+                       (evt.data[0] != 0x00 && evt.data[0] != 0x01)) {
+                ignored_invalid = true;
+            } else {
+                int cmd = s_awaiting_cmd_id;
+                int result = (evt.data[0] == 0x01) ? 1 : 0;
+                s_cmd_awaiting_notify = false;
+                s_awaiting_cmd_id = 0;
+                s_notify_deadline_us = 0;
+                s_notify_settle_until_us = now + CMD_NOTIFY_SETTLE_US;
+                s_cmd_feedback_seq++;
+                s_cmd_feedback_cmd = cmd;
+                s_cmd_feedback_result = result;
+                s_cmd_feedback_source = BLE_CMD_FB_SOURCE_NOTIFY;
+                s_cmd_feedback_detail = evt.data[0];
+                s_cmd_feedback_log_pending = true;
+            }
+        }
+    }
+    xSemaphoreGive(s_lock);
+
+    if (!have) {
+        return false;
+    }
+
+    char hex[NOTIFY_DATA_MAX * 3 + 4];
+    size_t pos = 0;
+    hex[0] = '\0';
+    uint16_t shown = evt.len;
+    if (shown > NOTIFY_DATA_MAX) {
+        shown = NOTIFY_DATA_MAX;
+    }
+    for (uint16_t i = 0; i < shown; i++) {
+        int n = snprintf(hex + pos, sizeof(hex) - pos, "%s%02x",
+                         i ? " " : "", evt.data[i]);
+        if (n <= 0 || (size_t)n >= sizeof(hex) - pos) {
+            break;
+        }
+        pos += (size_t)n;
+    }
+    if (evt.len == 0) {
+        snprintf(hex, sizeof(hex), "(empty)");
+    }
+    ESP_LOGI(TAG, "notify rx: handle=%u len=%u data=%s%s",
+             evt.attr_handle, (unsigned)evt.len, hex,
+             evt.truncated ? "..." : "");
+
+    if (!target) {
+        ESP_LOGI(TAG, "notify ignored: unexpected handle (conn=0x%04x)",
+                 evt.conn_handle);
+    } else if (ignored_no_pending) {
+        ESP_LOGI(TAG, "notify ignored: no command awaiting feedback");
+    } else if (ignored_invalid) {
+        ESP_LOGI(TAG, "notify ignored: invalid feedback payload (len=%u)",
+                 (unsigned)evt.len);
+    }
+    return true;
+}
+
+/*
+ * GATT discovery state machine and deferred command dispatch.  All NimBLE
+ * procedure initiation stays on the BLE worker; callbacks only collect
+ * results and wake the worker.
+ */
+static bool ble_gatt_deferred(void)
+{
+    if (ble_process_one_notify()) {
+        return true;
+    }
+
+    enum {
+        GATT_ACT_NONE = 0,
+        GATT_ACT_START_SVCS,
+        GATT_ACT_START_CHRS,
+        GATT_ACT_START_DSCS,
+        GATT_ACT_ENABLE_NOTIFY,
+        GATT_ACT_FAIL,
+        GATT_ACT_READY,
+    } action = GATT_ACT_NONE;
+
+    uint16_t conn_handle = BLE_HS_CONN_HANDLE_NONE;
+    uint16_t chr_start = 0;
+    uint16_t chr_end = 0;
+    uint16_t dsc_start = 0;
+    uint16_t dsc_end = 0;
+    uint16_t enable_cccd_handle = 0;
+    uint16_t ready_cmd_handle = 0;
+    uint16_t ready_notify_handle = 0;
+    uint16_t ready_cccd_handle = 0;
+    uint8_t  ready_cmd_props = 0;
+    uint8_t  ready_notify_props = 0;
+    const char *fail_why = NULL;
+    int fail_detail = 0;
+    bool fail_has_detail = false;
+
+    bool log_feedback = false;
+    int feedback_cmd = 0;
+    int feedback_result = 0;
+    int feedback_detail = 0;
+    ble_cmd_feedback_source_t feedback_source = BLE_CMD_FB_SOURCE_NONE;
+
+    bool send_pending = false;
+    int pending_cmd = 0;
+
+    bool notify_timeout = false;
+    int timeout_cmd = 0;
+
+    int64_t now = esp_timer_get_time();
+
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+
+    if (s_cmd_feedback_log_pending) {
+        s_cmd_feedback_log_pending = false;
+        feedback_cmd = s_cmd_feedback_cmd;
+        feedback_result = s_cmd_feedback_result;
+        feedback_detail = s_cmd_feedback_detail;
+        feedback_source = s_cmd_feedback_source;
+        log_feedback = true;
+    }
+
+    if (s_cmd_awaiting_notify && s_notify_deadline_us != 0 &&
+        now >= s_notify_deadline_us) {
+        timeout_cmd = s_awaiting_cmd_id;
+        s_cmd_awaiting_notify = false;
+        s_awaiting_cmd_id = 0;
+        s_notify_deadline_us = 0;
+        s_pending_cmd_valid = false;
+        s_pending_cmd_id = 0;
+        s_notify_settle_until_us = now + CMD_NOTIFY_SETTLE_US;
+        s_cmd_feedback_seq++;
+        s_cmd_feedback_cmd = timeout_cmd;
+        s_cmd_feedback_result = 0;
+        s_cmd_feedback_detail = BLE_HS_ETIMEOUT;
+        s_cmd_feedback_source = BLE_CMD_FB_SOURCE_TIMEOUT;
+        notify_timeout = true;
+    }
+
+    if (s_gatt_state == GATT_ST_IDLE && s_gatt_need_discover &&
+        s_connected && !s_connecting && !s_waiting_old_disc) {
+        s_gatt_need_discover = false;
+        s_gatt_state = GATT_ST_DISCOVERING_SVCS;
+        s_gatt_svc_done = false;
+        s_gatt_chr_done = false;
+        s_gatt_dsc_done = false;
+        s_gatt_notify_enable_done = false;
+        s_gatt_notify_enable_status = 0;
+        s_gatt_disc_err = 0;
+        s_gatt_svc_index = 0;
+        s_gatt_svc_count = 0;
+        s_gatt_chr_count = 0;
+        s_gatt_dsc_count = 0;
+        s_gatt_svc_truncated = false;
+        s_gatt_chr_truncated = false;
+        s_gatt_dsc_truncated = false;
+        s_gatt_svc_found = false;
+        s_gatt_cmd_found = false;
+        s_gatt_notify_found = false;
+        s_cmd_val_handle = 0;
+        s_cmd_props = 0;
+        s_notify_val_handle = 0;
+        s_notify_def_handle = 0;
+        s_notify_svc_end_handle = 0;
+        s_notify_props = 0;
+        s_cccd_handle = 0;
+        s_gatt_deadline_us = now + GATT_DISC_TIMEOUT_US;
+        conn_handle = s_conn_handle;
+        action = GATT_ACT_START_SVCS;
+    } else if (s_gatt_state == GATT_ST_DISCOVERING_SVCS && s_gatt_svc_done) {
+        s_gatt_svc_done = false;
+        if ((s_gatt_disc_err != 0 && s_gatt_disc_err != BLE_HS_EDONE) ||
+            s_gatt_svc_count <= 0) {
+            s_gatt_state = GATT_ST_FAILED;
+            s_gatt_deadline_us = 0;
+            fail_why = "service discovery error or no services";
+            action = GATT_ACT_FAIL;
+        } else {
+            for (int i = 0; i < s_gatt_svc_count; i++) {
+                if (uuid_is_16(&s_gatt_svcs[i].uuid, CHAIR_SVC_UUID16)) {
+                    s_gatt_svc_found = true;
+                    break;
+                }
+            }
+            s_gatt_svc_index = 0;
+            s_gatt_state = GATT_ST_DISCOVERING_CHRS;
+            s_gatt_chr_done = false;
+            s_gatt_disc_err = 0;
+            chr_start = s_gatt_svcs[0].start_handle;
+            chr_end = s_gatt_svcs[0].end_handle;
+            s_gatt_deadline_us = now + GATT_DISC_TIMEOUT_US;
+            conn_handle = s_conn_handle;
+            action = GATT_ACT_START_CHRS;
+        }
+    } else if (s_gatt_state == GATT_ST_DISCOVERING_CHRS && s_gatt_chr_done) {
+        s_gatt_chr_done = false;
+        if (s_gatt_disc_err != 0 && s_gatt_disc_err != BLE_HS_EDONE) {
+            s_gatt_state = GATT_ST_FAILED;
+            s_gatt_deadline_us = 0;
+            fail_why = "characteristic discovery error";
+            action = GATT_ACT_FAIL;
+        } else {
+            s_gatt_svc_index++;
+            if (s_gatt_svc_index < s_gatt_svc_count) {
+                chr_start = s_gatt_svcs[s_gatt_svc_index].start_handle;
+                chr_end = s_gatt_svcs[s_gatt_svc_index].end_handle;
+                s_gatt_disc_err = 0;
+                s_gatt_deadline_us = now + GATT_DISC_TIMEOUT_US;
+                conn_handle = s_conn_handle;
+                action = GATT_ACT_START_CHRS;
+            } else if (!s_gatt_svc_found) {
+                s_gatt_state = GATT_ST_FAILED;
+                s_gatt_deadline_us = 0;
+                fail_why = "service 0xfe70 not found";
+                action = GATT_ACT_FAIL;
+            } else if (!s_gatt_cmd_found || s_cmd_val_handle == 0) {
+                s_gatt_state = GATT_ST_FAILED;
+                s_gatt_deadline_us = 0;
+                fail_why = "command characteristic 0001 not found";
+                action = GATT_ACT_FAIL;
+            } else if ((s_cmd_props & BLE_GATT_CHR_PROP_WRITE_NO_RSP) == 0) {
+                s_gatt_state = GATT_ST_FAILED;
+                s_gatt_deadline_us = 0;
+                fail_why = "command characteristic does not support WRITE_NO_RSP";
+                fail_detail = s_cmd_props;
+                fail_has_detail = true;
+                action = GATT_ACT_FAIL;
+            } else if (!s_gatt_notify_found || s_notify_val_handle == 0) {
+                s_gatt_state = GATT_ST_FAILED;
+                s_gatt_deadline_us = 0;
+                fail_why = "notify characteristic 0002 not found";
+                action = GATT_ACT_FAIL;
+            } else if ((s_notify_props & BLE_GATT_CHR_PROP_NOTIFY) == 0) {
+                s_gatt_state = GATT_ST_FAILED;
+                s_gatt_deadline_us = 0;
+                fail_why = "notify characteristic does not support NOTIFY";
+                fail_detail = s_notify_props;
+                fail_has_detail = true;
+                action = GATT_ACT_FAIL;
+            } else {
+                uint16_t notify_end = s_notify_svc_end_handle;
+                for (int i = 0; i < s_gatt_chr_count; i++) {
+                    if (s_gatt_chrs[i].svc_index == s_notify_svc_index &&
+                        s_gatt_chrs[i].def_handle > s_notify_def_handle &&
+                        s_gatt_chrs[i].def_handle != 0 &&
+                        (uint16_t)(s_gatt_chrs[i].def_handle - 1) < notify_end) {
+                        notify_end = (uint16_t)(s_gatt_chrs[i].def_handle - 1);
+                    }
+                }
+                if (notify_end < s_notify_val_handle) {
+                    notify_end = s_notify_svc_end_handle;
+                }
+                s_gatt_state = GATT_ST_DISCOVERING_DSCS;
+                s_gatt_dsc_done = false;
+                s_gatt_disc_err = 0;
+                s_gatt_dsc_count = 0;
+                s_gatt_dsc_truncated = false;
+                s_cccd_handle = 0;
+                dsc_start = s_notify_val_handle;
+                dsc_end = notify_end;
+                s_gatt_deadline_us = now + GATT_DISC_TIMEOUT_US;
+                conn_handle = s_conn_handle;
+                action = GATT_ACT_START_DSCS;
+            }
+        }
+    } else if (s_gatt_state == GATT_ST_DISCOVERING_DSCS && s_gatt_dsc_done) {
+        s_gatt_dsc_done = false;
+        if (s_gatt_disc_err != 0 && s_gatt_disc_err != BLE_HS_EDONE) {
+            s_gatt_state = GATT_ST_FAILED;
+            s_gatt_deadline_us = 0;
+            fail_why = "descriptor discovery error";
+            action = GATT_ACT_FAIL;
+        } else if (s_cccd_handle == 0) {
+            s_gatt_state = GATT_ST_FAILED;
+            s_gatt_deadline_us = 0;
+            fail_why = "notify CCCD (0x2902) not found";
+            action = GATT_ACT_FAIL;
+        } else {
+            s_gatt_state = GATT_ST_ENABLING_NOTIFY;
+            s_gatt_notify_enable_done = false;
+            s_gatt_notify_enable_status = 0;
+            s_gatt_deadline_us = now + GATT_DISC_TIMEOUT_US;
+            enable_cccd_handle = s_cccd_handle;
+            conn_handle = s_conn_handle;
+            action = GATT_ACT_ENABLE_NOTIFY;
+        }
+    } else if (s_gatt_state == GATT_ST_ENABLING_NOTIFY &&
+               s_gatt_notify_enable_done) {
+        s_gatt_notify_enable_done = false;
+        if (s_gatt_notify_enable_status != 0) {
+            s_gatt_state = GATT_ST_FAILED;
+            s_gatt_deadline_us = 0;
+            fail_why = "enable notify write failed";
+            fail_detail = s_gatt_notify_enable_status;
+            fail_has_detail = true;
+            action = GATT_ACT_FAIL;
+        } else {
+            s_gatt_state = GATT_ST_READY;
+            s_gatt_deadline_us = 0;
+            ready_cmd_handle = s_cmd_val_handle;
+            ready_notify_handle = s_notify_val_handle;
+            ready_cccd_handle = s_cccd_handle;
+            ready_cmd_props = s_cmd_props;
+            ready_notify_props = s_notify_props;
+            action = GATT_ACT_READY;
+        }
+    } else if ((s_gatt_state == GATT_ST_DISCOVERING_SVCS ||
+                s_gatt_state == GATT_ST_DISCOVERING_CHRS ||
+                s_gatt_state == GATT_ST_DISCOVERING_DSCS ||
+                s_gatt_state == GATT_ST_ENABLING_NOTIFY) &&
+               s_gatt_deadline_us != 0 && now >= s_gatt_deadline_us) {
+        s_gatt_state = GATT_ST_FAILED;
+        s_gatt_deadline_us = 0;
+        fail_why = "GATT discovery timed out";
+        action = GATT_ACT_FAIL;
+    }
+
+    if (action == GATT_ACT_NONE && s_gatt_state == GATT_ST_READY &&
+        s_pending_cmd_valid && !s_cmd_awaiting_notify && s_connected &&
+        s_conn_handle != BLE_HS_CONN_HANDLE_NONE &&
+        now >= s_notify_settle_until_us) {
+        pending_cmd = s_pending_cmd_id;
+        s_pending_cmd_valid = false;
+        send_pending = true;
+    }
+    xSemaphoreGive(s_lock);
+
+    if (log_feedback) {
+        switch (feedback_source) {
+        case BLE_CMD_FB_SOURCE_NOTIFY:
+            ESP_LOGI(TAG, "cmd %d notify feedback: %d (%s), raw=0x%02x",
+                     feedback_cmd, feedback_result,
+                     feedback_result ? "success" : "fail",
+                     (unsigned)(feedback_detail & 0xFF));
+            break;
+        case BLE_CMD_FB_SOURCE_LOCAL_SEND:
+            ESP_LOGW(TAG, "cmd %d write-no-rsp failed: %d (0)",
+                     feedback_cmd, feedback_detail);
+            break;
+        case BLE_CMD_FB_SOURCE_DISCONNECT:
+            ESP_LOGI(TAG, "cmd %d notify aborted: disconnected (0)",
+                     feedback_cmd);
+            break;
+        case BLE_CMD_FB_SOURCE_TIMEOUT:
+            ESP_LOGW(TAG, "cmd %d notify timeout (0)", feedback_cmd);
+            break;
+        default:
+            break;
+        }
+    }
+
+    if (notify_timeout) {
+        ESP_LOGW(TAG, "cmd %d notify timeout after %d ms (0), keeping link",
+                 timeout_cmd, CMD_NOTIFY_TIMEOUT_MS);
+    }
+
+    if (action == GATT_ACT_FAIL) {
+        if (fail_has_detail) {
+            ESP_LOGW(TAG, "GATT discovery failed: %s (0x%02x)",
+                     fail_why ? fail_why : "unknown", fail_detail);
+        } else {
+            ESP_LOGW(TAG, "GATT discovery failed: %s",
+                     fail_why ? fail_why : "unknown");
+        }
+        app_ble_ctrl_dump_gatt();
+        return true;
+    }
+    if (action == GATT_ACT_READY) {
+        ESP_LOGI(TAG, "GATT ready: svc=0xfe70 cmd_handle=%u notify_handle=%u cccd_handle=%u (cmd_props=0x%02x notify_props=0x%02x)",
+                 ready_cmd_handle, ready_notify_handle, ready_cccd_handle,
+                 ready_cmd_props, ready_notify_props);
+        return true;
+    }
+    if (action == GATT_ACT_START_SVCS) {
+        int rc = ble_gattc_disc_all_svcs(conn_handle, gatt_svc_disc_cb, NULL);
+        if (rc != 0) {
+            ESP_LOGW(TAG, "GATT service discovery start failed: %d", rc);
+            xSemaphoreTake(s_lock, portMAX_DELAY);
+            if (s_gatt_state == GATT_ST_DISCOVERING_SVCS) {
+                s_gatt_state = GATT_ST_FAILED;
+                s_gatt_deadline_us = 0;
+            }
+            xSemaphoreGive(s_lock);
+            app_ble_ctrl_dump_gatt();
+        }
+        return true;
+    }
+    if (action == GATT_ACT_START_CHRS) {
+        int rc = ble_gattc_disc_all_chrs(conn_handle, chr_start, chr_end,
+                                         gatt_chr_disc_cb, NULL);
+        if (rc != 0) {
+            ESP_LOGW(TAG, "GATT characteristic discovery start failed: %d", rc);
+            xSemaphoreTake(s_lock, portMAX_DELAY);
+            if (s_gatt_state == GATT_ST_DISCOVERING_CHRS) {
+                s_gatt_state = GATT_ST_FAILED;
+                s_gatt_deadline_us = 0;
+            }
+            xSemaphoreGive(s_lock);
+            app_ble_ctrl_dump_gatt();
+        }
+        return true;
+    }
+    if (action == GATT_ACT_START_DSCS) {
+        int rc = ble_gattc_disc_all_dscs(conn_handle, dsc_start, dsc_end,
+                                         gatt_dsc_disc_cb, NULL);
+        if (rc != 0) {
+            ESP_LOGW(TAG, "GATT descriptor discovery start failed: %d", rc);
+            xSemaphoreTake(s_lock, portMAX_DELAY);
+            if (s_gatt_state == GATT_ST_DISCOVERING_DSCS) {
+                s_gatt_state = GATT_ST_FAILED;
+                s_gatt_deadline_us = 0;
+            }
+            xSemaphoreGive(s_lock);
+            app_ble_ctrl_dump_gatt();
+        }
+        return true;
+    }
+    if (action == GATT_ACT_ENABLE_NOTIFY) {
+        static const uint8_t cccd_enable[2] = { 0x01, 0x00 };
+        int rc = ble_gattc_write_flat(conn_handle, enable_cccd_handle,
+                                      cccd_enable, sizeof(cccd_enable),
+                                      gatt_cccd_write_cb, NULL);
+        if (rc != 0) {
+            ESP_LOGW(TAG, "enable notify write start failed: %d", rc);
+            xSemaphoreTake(s_lock, portMAX_DELAY);
+            if (s_gatt_state == GATT_ST_ENABLING_NOTIFY) {
+                s_gatt_state = GATT_ST_FAILED;
+                s_gatt_deadline_us = 0;
+            }
+            xSemaphoreGive(s_lock);
+            app_ble_ctrl_dump_gatt();
+        }
+        return true;
+    }
+    if (send_pending) {
+        ble_do_send_cmd(pending_cmd);
+        return true;
+    }
+    return false;
+}
+
 /* ---------- GAP events ---------- */
 
 static int gap_event_cb(struct ble_gap_event *event, void *arg)
@@ -1086,6 +1958,8 @@ static int gap_event_cb(struct ble_gap_event *event, void *arg)
             s_connect_cancel_pending = false;
             s_connect_link_due = false;
             manual = s_connect_manual;
+            gatt_reset_locked();
+            s_gatt_need_discover = true;
 
             for (int i = 0; i < s_store.count; i++) {
                 if (dev_addr_equal(&s_store.devs[i], &s_conn_dev)) {
@@ -1123,6 +1997,7 @@ static int gap_event_cb(struct ble_gap_event *event, void *arg)
             s_connect_deadline_us = 0;
             s_connected = false;
             s_conn_handle = BLE_HS_CONN_HANDLE_NONE;
+            gatt_reset_locked();
             if (s_store.current < s_store.count) {
                 s_auto_retry_due_us = esp_timer_get_time() + AUTO_RETRY_DELAY_US;
             }
@@ -1150,6 +2025,7 @@ static int gap_event_cb(struct ble_gap_event *event, void *arg)
         s_connected = false;
         s_connect_deadline_us = 0;
         s_connect_cancel_pending = false;
+        gatt_reset_locked();
 
         if (s_waiting_old_disc) {
             s_waiting_old_disc = false;
@@ -1168,6 +2044,36 @@ static int gap_event_cb(struct ble_gap_event *event, void *arg)
         xSemaphoreGive(s_lock);
 
         ESP_LOGW(TAG, "disconnected handle=%u reason=%d", handle, reason);
+        ble_worker_wake();
+        return 0;
+    }
+
+    case BLE_GAP_EVENT_NOTIFY_RX: {
+        struct os_mbuf *om = event->notify_rx.om;
+        uint16_t total = (om != NULL) ? OS_MBUF_PKTLEN(om) : 0;
+        notify_evt_t evt;
+        memset(&evt, 0, sizeof(evt));
+        evt.conn_handle = event->notify_rx.conn_handle;
+        evt.attr_handle = event->notify_rx.attr_handle;
+        evt.len = total;
+        evt.truncated = total > NOTIFY_DATA_MAX;
+        if (om != NULL && total > 0) {
+            uint16_t copy_len = total > NOTIFY_DATA_MAX
+                                    ? NOTIFY_DATA_MAX : total;
+            if (os_mbuf_copydata(om, 0, copy_len, evt.data) != 0) {
+                evt.len = 0;
+            }
+        }
+        xSemaphoreTake(s_lock, portMAX_DELAY);
+        if (s_notify_q_count < NOTIFY_Q_LEN) {
+            s_notify_q[s_notify_q_tail] = evt;
+            s_notify_q_tail =
+                (uint8_t)((s_notify_q_tail + 1) % NOTIFY_Q_LEN);
+            s_notify_q_count++;
+        } else {
+            s_notify_q_dropped++;
+        }
+        xSemaphoreGive(s_lock);
         ble_worker_wake();
         return 0;
     }
@@ -1230,6 +2136,11 @@ static bool ble_worker_deferred(void)
             }
             xSemaphoreGive(s_lock);
         }
+        return true;
+    }
+
+    /* 0.5 GATT discovery and deferred command write/feedback. */
+    if (ble_gatt_deferred()) {
         return true;
     }
 
@@ -1581,6 +2492,190 @@ void app_ble_ctrl_get_connected_name(char *buf, size_t len)
     }
 }
 
+bool app_ble_ctrl_is_gatt_ready(void)
+{
+    if (s_lock == NULL) {
+        return false;
+    }
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    bool v = (s_gatt_state == GATT_ST_READY);
+    xSemaphoreGive(s_lock);
+    return v;
+}
+
+bool app_ble_ctrl_is_gatt_failed(void)
+{
+    if (s_lock == NULL) {
+        return false;
+    }
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    bool v = (s_gatt_state == GATT_ST_FAILED);
+    xSemaphoreGive(s_lock);
+    return v;
+}
+
+bool app_ble_ctrl_is_notify_enabled(void)
+{
+    if (s_lock == NULL) {
+        return false;
+    }
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    bool v = (s_gatt_state == GATT_ST_READY && s_cccd_handle != 0);
+    xSemaphoreGive(s_lock);
+    return v;
+}
+
+bool app_ble_ctrl_get_pending_cmd(int *cmd_id)
+{
+    if (s_lock == NULL) {
+        return false;
+    }
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    bool pending = s_cmd_awaiting_notify || s_pending_cmd_valid;
+    if (pending && cmd_id != NULL) {
+        *cmd_id = s_cmd_awaiting_notify ? s_awaiting_cmd_id : s_pending_cmd_id;
+    }
+    xSemaphoreGive(s_lock);
+    return pending;
+}
+
+bool app_ble_ctrl_get_cmd_feedback(uint32_t *seq, int *cmd_id, int *result,
+                                   ble_cmd_feedback_source_t *source)
+{
+    if (s_lock == NULL) {
+        return false;
+    }
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    bool have = (s_cmd_feedback_seq != 0);
+    if (have) {
+        if (seq != NULL) {
+            *seq = s_cmd_feedback_seq;
+        }
+        if (cmd_id != NULL) {
+            *cmd_id = s_cmd_feedback_cmd;
+        }
+        if (result != NULL) {
+            *result = s_cmd_feedback_result;
+        }
+        if (source != NULL) {
+            *source = s_cmd_feedback_source;
+        }
+    }
+    xSemaphoreGive(s_lock);
+    return have;
+}
+
+void app_ble_ctrl_dump_gatt(void)
+{
+    if (s_lock == NULL) {
+        return;
+    }
+
+    gatt_state_t state;
+    int svc_count;
+    int chr_count;
+    int dsc_count;
+    bool svc_trunc;
+    bool chr_trunc;
+    bool dsc_trunc;
+    uint16_t cmd_handle = 0;
+    uint8_t cmd_props = 0;
+    ble_uuid_any_t cmd_uuid;
+    uint16_t notify_handle = 0;
+    uint8_t notify_props = 0;
+    ble_uuid_any_t notify_uuid;
+    uint16_t cccd_handle = 0;
+    memset(&cmd_uuid, 0, sizeof(cmd_uuid));
+    memset(&notify_uuid, 0, sizeof(notify_uuid));
+
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    state = s_gatt_state;
+    svc_count = s_gatt_svc_count;
+    chr_count = s_gatt_chr_count;
+    dsc_count = s_gatt_dsc_count;
+    svc_trunc = s_gatt_svc_truncated;
+    chr_trunc = s_gatt_chr_truncated;
+    dsc_trunc = s_gatt_dsc_truncated;
+    cmd_handle = s_cmd_val_handle;
+    cmd_props = s_cmd_props;
+    cmd_uuid = s_cmd_uuid;
+    notify_handle = s_notify_val_handle;
+    notify_props = s_notify_props;
+    notify_uuid = s_notify_uuid;
+    cccd_handle = s_cccd_handle;
+    xSemaphoreGive(s_lock);
+
+    ESP_LOGI(TAG, "GATT table: state=%s services=%d chars=%d descriptors=%d%s%s%s",
+             gatt_state_name(state), svc_count, chr_count, dsc_count,
+             svc_trunc ? " (services truncated)" : "",
+             chr_trunc ? " (chars truncated)" : "",
+             dsc_trunc ? " (descs truncated)" : "");
+    if (cmd_handle != 0) {
+        char cmd_str[BLE_UUID_STR_LEN];
+        uuid_to_string(&cmd_uuid, cmd_str, sizeof(cmd_str));
+        ESP_LOGI(TAG, "  selected cmd char: uuid=%s val_handle=%u props=0x%02x",
+                 cmd_str, cmd_handle, cmd_props);
+    }
+    if (notify_handle != 0) {
+        char ntf_str[BLE_UUID_STR_LEN];
+        uuid_to_string(&notify_uuid, ntf_str, sizeof(ntf_str));
+        ESP_LOGI(TAG, "  selected notify char: uuid=%s val_handle=%u props=0x%02x cccd_handle=%u",
+                 ntf_str, notify_handle, notify_props, cccd_handle);
+    }
+
+    if (svc_count > GATT_MAX_SVCS) {
+        svc_count = GATT_MAX_SVCS;
+    }
+    for (int i = 0; i < svc_count; i++) {
+        gatt_svc_rec_t rec;
+        xSemaphoreTake(s_lock, portMAX_DELAY);
+        rec = s_gatt_svcs[i];
+        xSemaphoreGive(s_lock);
+        char uuid[BLE_UUID_STR_LEN];
+        uuid_to_string(&rec.uuid, uuid, sizeof(uuid));
+        ESP_LOGI(TAG, "  svc[%d] uuid=%s handles=%u..%u",
+                 i, uuid, rec.start_handle, rec.end_handle);
+    }
+
+    if (chr_count > GATT_MAX_CHRS) {
+        chr_count = GATT_MAX_CHRS;
+    }
+    for (int i = 0; i < chr_count; i++) {
+        gatt_chr_rec_t rec;
+        xSemaphoreTake(s_lock, portMAX_DELAY);
+        rec = s_gatt_chrs[i];
+        xSemaphoreGive(s_lock);
+        char uuid[BLE_UUID_STR_LEN];
+        uuid_to_string(&rec.uuid, uuid, sizeof(uuid));
+        bool writable =
+            (rec.properties &
+             (BLE_GATT_CHR_PROP_WRITE | BLE_GATT_CHR_PROP_WRITE_NO_RSP)) != 0;
+        const char *role = "";
+        if (rec.role == GATT_CHR_ROLE_CMD) {
+            role = " [cmd char]";
+        } else if (rec.role == GATT_CHR_ROLE_NOTIFY) {
+            role = " [notify char]";
+        }
+        ESP_LOGI(TAG, "  chr[%d] svc=%u uuid=%s val_handle=%u props=0x%02x%s%s",
+                 i, (unsigned)rec.svc_index, uuid, rec.val_handle,
+                 rec.properties, writable ? " [writable]" : "", role);
+    }
+
+    if (dsc_count > GATT_MAX_DSCS) {
+        dsc_count = GATT_MAX_DSCS;
+    }
+    for (int i = 0; i < dsc_count; i++) {
+        gatt_dsc_rec_t rec;
+        xSemaphoreTake(s_lock, portMAX_DELAY);
+        rec = s_gatt_dscs[i];
+        xSemaphoreGive(s_lock);
+        char uuid[BLE_UUID_STR_LEN];
+        uuid_to_string(&rec.uuid, uuid, sizeof(uuid));
+        ESP_LOGI(TAG, "  dsc[%d] handle=%u uuid=%s%s",
+                 i, rec.handle, uuid, rec.cccd ? " [CCCD]" : "");
+    }
+}
+
 int app_ble_ctrl_paired_count(void)
 {
     if (s_lock == NULL) {
@@ -1674,6 +2769,7 @@ static void ble_do_delete_paired(int idx)
         /* Pre-clear so the disconnect handler does not try to reconnect. */
         s_conn_handle = BLE_HS_CONN_HANDLE_NONE;
         s_connected = false;
+        gatt_reset_locked();
     }
 
     s_auto_retry_due_us = 0;
@@ -1785,12 +2881,39 @@ static void ble_do_send_cmd(int cmd_id)
         return;
     }
 
+    int64_t now = esp_timer_get_time();
     bool connected = false;
-    char display[BLE_CTRL_NAME_LEN] = "";
+    bool gatt_ready = false;
+    bool queued = false;
+    bool send_now = false;
+    uint16_t conn_handle = BLE_HS_CONN_HANDLE_NONE;
+    uint16_t val_handle = 0;
+    uint8_t props = 0;
+
     xSemaphoreTake(s_lock, portMAX_DELAY);
     connected = s_connected;
-    if (connected) {
-        app_ble_ctrl_format_name(&s_conn_dev, display, sizeof(display));
+    gatt_ready = (s_gatt_state == GATT_ST_READY && s_cmd_val_handle != 0 &&
+                  s_notify_val_handle != 0 && s_cccd_handle != 0);
+    conn_handle = s_conn_handle;
+    val_handle = s_cmd_val_handle;
+    props = s_cmd_props;
+    if (connected && gatt_ready) {
+        if (s_cmd_awaiting_notify || s_pending_cmd_valid ||
+            s_notify_q_count > 0 || now < s_notify_settle_until_us) {
+            /* Keep one command queued behind the current feedback or settle
+             * window so a duplicate notification cannot be misattributed. */
+            s_pending_cmd_valid = true;
+            s_pending_cmd_id = cmd_id;
+            queued = true;
+        } else {
+            /* Reserve the single in-flight slot before releasing the lock so
+             * an immediate notification cannot race with the write call. */
+            s_cmd_awaiting_notify = true;
+            s_awaiting_cmd_id = cmd_id;
+            s_notify_deadline_us = now +
+                                   (int64_t)CMD_NOTIFY_TIMEOUT_MS * 1000;
+            send_now = true;
+        }
     }
     xSemaphoreGive(s_lock);
 
@@ -1798,11 +2921,65 @@ static void ble_do_send_cmd(int cmd_id)
         ESP_LOGW(TAG, "cmd %d not sent: no connected device", cmd_id);
         return;
     }
+    if (!gatt_ready) {
+        ESP_LOGW(TAG, "cmd %d not sent: GATT/notify not ready", cmd_id);
+        return;
+    }
+    if (queued) {
+        ESP_LOGI(TAG, "cmd %d queued (feedback pending or settle window)", cmd_id);
+        return;
+    }
+    if (!send_now) {
+        return;
+    }
 
-    /* TODO(protocol): replace this log with the massage-chair GATT write
-     * once the service/characteristic UUIDs and payload format are known. */
-    ESP_LOGI(TAG, "reserved control command %d -> %s (protocol TBD, no bytes sent)",
-             cmd_id, display);
+    if ((props & BLE_GATT_CHR_PROP_WRITE_NO_RSP) == 0) {
+        ESP_LOGW(TAG, "cmd %d not sent: cmd char lacks WRITE_NO_RSP (props=0x%02x)",
+                 cmd_id, props);
+        xSemaphoreTake(s_lock, portMAX_DELAY);
+        if (s_cmd_awaiting_notify && s_awaiting_cmd_id == cmd_id) {
+            s_cmd_awaiting_notify = false;
+            s_awaiting_cmd_id = 0;
+            s_notify_deadline_us = 0;
+            s_cmd_feedback_seq++;
+            s_cmd_feedback_cmd = cmd_id;
+            s_cmd_feedback_result = 0;
+            s_cmd_feedback_detail = -1;
+            s_cmd_feedback_source = BLE_CMD_FB_SOURCE_LOCAL_SEND;
+            s_cmd_feedback_log_pending = true;
+        }
+        xSemaphoreGive(s_lock);
+        ble_worker_wake();
+        return;
+    }
+
+    uint8_t value = (uint8_t)cmd_id;   /* hex 0x01 / 0x02 / 0x03 */
+    int rc = ble_gattc_write_no_rsp_flat(conn_handle, val_handle,
+                                         &value, sizeof(value));
+    if (rc != 0) {
+        ESP_LOGW(TAG, "cmd %d write-no-rsp failed: rc=%d", cmd_id, rc);
+        bool still_awaiting = false;
+        xSemaphoreTake(s_lock, portMAX_DELAY);
+        if (s_cmd_awaiting_notify && s_awaiting_cmd_id == cmd_id) {
+            still_awaiting = true;
+            s_cmd_awaiting_notify = false;
+            s_awaiting_cmd_id = 0;
+            s_notify_deadline_us = 0;
+            s_cmd_feedback_seq++;
+            s_cmd_feedback_cmd = cmd_id;
+            s_cmd_feedback_result = 0;
+            s_cmd_feedback_detail = rc;
+            s_cmd_feedback_source = BLE_CMD_FB_SOURCE_LOCAL_SEND;
+            s_cmd_feedback_log_pending = true;
+        }
+        xSemaphoreGive(s_lock);
+        if (still_awaiting) {
+            ble_worker_wake();
+        }
+    } else {
+        ESP_LOGI(TAG, "cmd %d write-no-rsp sent (0x%02x), waiting notify",
+                 cmd_id, (unsigned)value);
+    }
 }
 
 esp_err_t app_ble_ctrl_send_cmd(int cmd_id)
@@ -1815,11 +2992,21 @@ esp_err_t app_ble_ctrl_send_cmd(int cmd_id)
     }
 
     bool connected = false;
+    bool gatt_ready = false;
+    gatt_state_t gatt_state = GATT_ST_IDLE;
     xSemaphoreTake(s_lock, portMAX_DELAY);
     connected = s_connected;
+    gatt_ready = (s_gatt_state == GATT_ST_READY && s_cmd_val_handle != 0);
+    gatt_state = s_gatt_state;
     xSemaphoreGive(s_lock);
+
     if (!connected) {
         ESP_LOGW(TAG, "cmd %d not sent: no connected device", cmd_id);
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (!gatt_ready) {
+        ESP_LOGW(TAG, "cmd %d not sent: GATT not ready (%s)",
+                 cmd_id, gatt_state_name(gatt_state));
         return ESP_ERR_INVALID_STATE;
     }
 

@@ -1,0 +1,7 @@
+dependencies:
+  idf:
+    version: ">=6.2"
+
+  # BSP 仓库位于本工程同级的 workspace 目录：/home/jcy/workspace/esp-mosaico-bsp
+  esp-mosaico-bsp:
+    path: ../../../../../../esp-mosaico-bsp/components/esp-mosaico-bsp

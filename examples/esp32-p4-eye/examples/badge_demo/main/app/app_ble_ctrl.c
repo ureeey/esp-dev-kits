@@ -63,15 +63,15 @@ static const char *TAG = "ble_ctrl";
 #define NOTIFY_Q_LEN             8
 #define NOTIFY_DATA_MAX          8
 
-/* Massage-chair GATT protocol (from the vendor BLE debug screenshots):
+/* Treadmill GATT protocol (from the vendor BLE debug screenshots):
  *   service 0000fe70-...   -> write char 00000001-... (WRITE NO RESPONSE)
  *                             notify char 00000002-... (NOTIFY + CCCD 0x2902)
- *   command: one byte 0x01 / 0x02 / 0x03
+ *   command: one byte 0x01 = pause, 0x02 = resume, 0x03 = stop/end run
  *   feedback via notify: 0x01 = success, 0x00 = failure
  */
-#define CHAIR_SVC_UUID16         0xFE70
-#define CHAIR_CMD_CHR_UUID16     0x0001
-#define CHAIR_NTF_CHR_UUID16     0x0002
+#define TREADMILL_SVC_UUID16         0xFE70
+#define TREADMILL_CMD_CHR_UUID16     0x0001
+#define TREADMILL_NTF_CHR_UUID16     0x0002
 #define GATT_CCCD_UUID16         0x2902
 
 #define EVT_SYNC            BIT0
@@ -1321,12 +1321,12 @@ static int gatt_chr_disc_cb(uint16_t conn_handle,
     if (conn_handle == s_conn_handle &&
         s_gatt_state == GATT_ST_DISCOVERING_CHRS) {
         if (error->status == 0 && chr != NULL) {
-            bool in_chair_svc =
+            bool in_treadmill_svc =
                 (s_gatt_svc_index >= 0 && s_gatt_svc_index < s_gatt_svc_count &&
                  uuid_is_16(&s_gatt_svcs[s_gatt_svc_index].uuid,
-                            CHAIR_SVC_UUID16));
+                            TREADMILL_SVC_UUID16));
             uint8_t role = GATT_CHR_ROLE_NONE;
-            if (in_chair_svc && uuid_is_16(&chr->uuid, CHAIR_CMD_CHR_UUID16)) {
+            if (in_treadmill_svc && uuid_is_16(&chr->uuid, TREADMILL_CMD_CHR_UUID16)) {
                 role = GATT_CHR_ROLE_CMD;
                 if (!s_gatt_cmd_found) {
                     s_gatt_cmd_found = true;
@@ -1334,8 +1334,8 @@ static int gatt_chr_disc_cb(uint16_t conn_handle,
                     s_cmd_props = chr->properties;
                     s_cmd_uuid = chr->uuid;
                 }
-            } else if (in_chair_svc &&
-                       uuid_is_16(&chr->uuid, CHAIR_NTF_CHR_UUID16)) {
+            } else if (in_treadmill_svc &&
+                       uuid_is_16(&chr->uuid, TREADMILL_NTF_CHR_UUID16)) {
                 role = GATT_CHR_ROLE_NOTIFY;
                 if (!s_gatt_notify_found) {
                     s_gatt_notify_found = true;
@@ -1640,7 +1640,7 @@ static bool ble_gatt_deferred(void)
             action = GATT_ACT_FAIL;
         } else {
             for (int i = 0; i < s_gatt_svc_count; i++) {
-                if (uuid_is_16(&s_gatt_svcs[i].uuid, CHAIR_SVC_UUID16)) {
+                if (uuid_is_16(&s_gatt_svcs[i].uuid, TREADMILL_SVC_UUID16)) {
                     s_gatt_svc_found = true;
                     break;
                 }

@@ -6,7 +6,7 @@
  *   - scanning and pairing (one active connection, up to 5 saved devices)
  *   - NVS persistence of paired devices + the current device
  *   - automatic reconnect to the current device at boot / after link loss
- *   - a reserved hook for the three massage-chair control commands
+ *   - three treadmill control commands (1 = pause, 2 = resume, 3 = stop/end)
  */
 
 #pragma once
@@ -80,10 +80,10 @@ bool app_ble_ctrl_connected_is(const ble_ctrl_dev_t *dev);
 /** @brief Human-readable name (or MAC) of the connected device, "" if none. */
 void app_ble_ctrl_get_connected_name(char *buf, size_t len);
 
-/* ---------- GATT (massage-chair command/notify characteristics) ---------- */
+/* ---------- GATT (treadmill command/notify characteristics) ---------- */
 
 /**
- * @brief True once the chair service (0xFE70), command char (0001), notify
+ * @brief True once the treadmill service (0xFE70), command char (0001), notify
  *        char (0002) and CCCD are found and notifications are enabled.
  */
 bool app_ble_ctrl_is_gatt_ready(void);
@@ -155,9 +155,9 @@ void app_ble_ctrl_format_name(const ble_ctrl_dev_t *dev, char *buf, size_t len);
 /* ---------- control commands ---------- */
 
 /**
- * @brief Send a massage-chair command (1..3).
+ * @brief Send a treadmill command (1..3: pause / resume / stop or end run).
  *
- * Writes one byte 0x01/0x02/0x03 to the chair command characteristic
+ * Writes one byte 0x01/0x02/0x03 to the treadmill command characteristic
  * (WRITE NO RESPONSE) and waits for the notify feedback on characteristic
  * 0002 (0x01 = success, 0x00 = failure).  Feedback is reported through
  * app_ble_ctrl_get_cmd_feedback().
